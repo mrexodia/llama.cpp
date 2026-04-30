@@ -1508,6 +1508,16 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     default: type = LLM_TYPE_UNKNOWN;
                 }
             } break;
+        case LLM_ARCH_TALKIE:
+            {
+                if (!ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps, false)) {
+                    hparams.f_norm_rms_eps = 1e-5f;
+                }
+                switch (hparams.n_layer) {
+                    case 40: type = LLM_TYPE_13B; break;
+                    default: type = LLM_TYPE_UNKNOWN;
+                }
+            } break;
         case LLM_ARCH_CODESHELL:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS, hparams.f_norm_eps);
@@ -4326,6 +4336,31 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
 
                         layer.ffn_up     = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, 0);
                         layer.ffn_up_b   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "bias", i),   {n_ff}, 0);
+                    }
+                } break;
+            case LLM_ARCH_TALKIE:
+                {
+                    tok_embd = create_tensor(tn(LLM_TENSOR_TALKIE_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+                    output   = create_tensor(tn(LLM_TENSOR_TALKIE_OUTPUT),             {n_embd, n_vocab}, 0);
+                    talkie_output_gain = create_tensor(tn(LLM_TENSOR_TALKIE_OUTPUT_GAIN), {1}, 0);
+
+                    for (int i = 0; i < n_layer; ++i) {
+                        auto & layer = layers[i];
+
+                        layer.wq = create_tensor(tn(LLM_TENSOR_TALKIE_ATTN_Q, "weight", i), {n_embd, n_embd}, 0);
+                        layer.wk = create_tensor(tn(LLM_TENSOR_TALKIE_ATTN_K, "weight", i), {n_embd, n_embd}, 0);
+                        layer.wv = create_tensor(tn(LLM_TENSOR_TALKIE_ATTN_V, "weight", i), {n_embd, n_embd}, 0);
+                        layer.wo = create_tensor(tn(LLM_TENSOR_TALKIE_ATTN_OUT, "weight", i), {n_embd, n_embd}, 0);
+
+                        layer.talkie_attn_head_gain = create_tensor(tn(LLM_TENSOR_TALKIE_ATTN_HEAD_GAIN, i), {n_head}, 0);
+                        layer.talkie_attn_gain      = create_tensor(tn(LLM_TENSOR_TALKIE_ATTN_GAIN,      i), {1}, 0);
+
+                        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_TALKIE_MLP_GATE,   "weight", i), {n_embd, n_ff}, 0);
+                        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_TALKIE_MLP_LINEAR, "weight", i), {n_embd, n_ff}, 0);
+                        layer.ffn_down = create_tensor(tn(LLM_TENSOR_TALKIE_MLP_RESID,  "weight", i), {n_ff, n_embd}, 0);
+
+                        layer.talkie_mlp_gain   = create_tensor(tn(LLM_TENSOR_TALKIE_MLP_GAIN,   i), {1}, 0);
+                        layer.talkie_embed_skip = create_tensor(tn(LLM_TENSOR_TALKIE_EMBED_SKIP, i), {1}, 0);
                     }
                 } break;
             case LLM_ARCH_CODESHELL:
@@ -8728,6 +8763,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
             {
                 llm = std::make_unique<llm_build_gpt2>(*this, params);
             } break;
+        case LLM_ARCH_TALKIE:
+            {
+                llm = std::make_unique<llm_build_talkie>(*this, params);
+            } break;
         case LLM_ARCH_CODESHELL:
             {
                 llm = std::make_unique<llm_build_codeshell>(*this, params);
@@ -9293,6 +9332,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_STARCODER2:
         case LLM_ARCH_OPENELM:
         case LLM_ARCH_GPTNEOX:
+        case LLM_ARCH_TALKIE:
         case LLM_ARCH_CODESHELL:
         case LLM_ARCH_ORION:
         case LLM_ARCH_NEMOTRON:

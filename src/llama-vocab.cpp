@@ -424,6 +424,12 @@ struct llm_tokenizer_bpe : llm_tokenizer {
                     "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)",
                 };
                 break;
+            case LLAMA_VOCAB_PRE_TYPE_TALKIE:
+                regex_exprs = {
+                    "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+                };
+                byte_encode = false;
+                break;
             case LLAMA_VOCAB_PRE_TYPE_GPT4O:
             case LLAMA_VOCAB_PRE_TYPE_MINIMAX_M2:
                 regex_exprs = {
@@ -588,7 +594,7 @@ struct llm_tokenizer_bpe_session {
 
             while (offset < word.size()) {
                 llm_symbol sym;
-                size_t char_len = std::min(word.size() - offset, (size_t) unicode_len_utf8(word[offset]));
+                size_t char_len = tok_pre == LLAMA_VOCAB_PRE_TYPE_TALKIE ? 1 : std::min(word.size() - offset, (size_t) unicode_len_utf8(word[offset]));
                 sym.text = word.c_str() + offset;
                 sym.n = char_len;
                 offset += sym.n;
@@ -660,7 +666,7 @@ struct llm_tokenizer_bpe_session {
                 if (token == LLAMA_TOKEN_NULL) {
                     for (auto j = str.begin(); j != str.end(); ++j) {
                         llama_token token_multibyte = LLAMA_TOKEN_NULL;
-                        if (tokenizer.byte_encode) {
+                        if (tokenizer.byte_encode || tok_pre == LLAMA_VOCAB_PRE_TYPE_TALKIE) {
                             std::string byte_str(1, *j);
                             token_multibyte = vocab.text_to_token(byte_str);
                         } else {
@@ -1651,6 +1657,7 @@ struct llama_vocab::impl {
     bool remove_extra_whitespaces   = false;
     bool escape_whitespaces         = true;
     bool treat_whitespace_as_suffix = false;
+    bool bpe_ranks_from_tokens      = false;
 
     std::unordered_map<std::string, llama_token> token_to_id;
     std::vector<token_data>                      id_to_token;
@@ -1800,6 +1807,17 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
             special_mask_id = 103;
 
             add_sep = true;
+        } else if (tokenizer_model == "tiktoken") {
+            type = LLAMA_VOCAB_TYPE_BPE;
+
+            bpe_ranks_from_tokens = true;
+
+            special_bos_id  = LLAMA_TOKEN_NULL;
+            special_eos_id  = LLAMA_TOKEN_NULL;
+            special_unk_id  = LLAMA_TOKEN_NULL;
+            special_sep_id  = LLAMA_TOKEN_NULL;
+            special_pad_id  = LLAMA_TOKEN_NULL;
+            special_mask_id = LLAMA_TOKEN_NULL;
         } else if (tokenizer_model == "gpt2") {
             type = LLAMA_VOCAB_TYPE_BPE;
 
@@ -2102,6 +2120,11 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
                 tokenizer_pre == "kanana2") {
                 pre_type = LLAMA_VOCAB_PRE_TYPE_GPT4O;
                 clean_spaces = false;
+            } else if (
+                tokenizer_pre == "talkie") {
+                pre_type = LLAMA_VOCAB_PRE_TYPE_TALKIE;
+                clean_spaces = false;
+                bpe_ranks_from_tokens = true;
             } else if (
                 tokenizer_pre == "tiny_aya") {
                 pre_type = LLAMA_VOCAB_PRE_TYPE_TINY_AYA;
@@ -2850,6 +2873,9 @@ uint8_t llama_vocab::impl::token_to_byte(llama_token id) const {
             return strtol(buf.c_str(), NULL, 16);
         }
         case LLAMA_VOCAB_TYPE_BPE: {
+            if (pre_type == LLAMA_VOCAB_PRE_TYPE_TALKIE && token_data.text.size() == 1) {
+                return (uint8_t) token_data.text[0];
+            }
             // Gemma4 uses BPE with SPM-style byte fallback tokens (<0xXX>)
             auto buf = token_data.text.substr(3, 2);
             return strtol(buf.c_str(), NULL, 16);
@@ -3324,6 +3350,9 @@ int32_t llama_vocab::impl::token_to_piece(llama_token token, char * buf, int32_t
                     return _try_copy(token_text.data(), token_text.size());
                 }
                 if (attr & LLAMA_TOKEN_ATTR_NORMAL) {
+                    if (pre_type == LLAMA_VOCAB_PRE_TYPE_TALKIE) {
+                        return _try_copy(token_text.data(), token_text.size());
+                    }
                     if (escape_whitespaces) {
                         // SPM-style BPE: tokens contain ▁ for spaces
                         std::string result = token_text;
@@ -3609,6 +3638,10 @@ llama_token llama_vocab::byte_to_token(uint8_t ch) const {
         }
         case LLAMA_VOCAB_TYPE_WPM:
         case LLAMA_VOCAB_TYPE_BPE: {
+            if (pimpl->pre_type == LLAMA_VOCAB_PRE_TYPE_TALKIE) {
+                const char buf[2] = { (char)ch, 0 };
+                return pimpl->token_to_id.at(buf);
+            }
             return pimpl->token_to_id.at(unicode_byte_to_utf8(ch));
         }
         case LLAMA_VOCAB_TYPE_PLAMO2: {
@@ -3763,12 +3796,23 @@ int llama_vocab::max_token_len() const {
 }
 
 int llama_vocab::find_bpe_rank(const std::string & token_left, const std::string & token_right) const {
-    GGML_ASSERT(token_left.find(' ')   == std::string::npos);
-    GGML_ASSERT(token_right.find(' ')  == std::string::npos);
+    if (!pimpl->bpe_ranks_from_tokens) {
+        GGML_ASSERT(token_left.find(' ')   == std::string::npos);
+        GGML_ASSERT(token_right.find(' ')  == std::string::npos);
+    }
 
     auto it = pimpl->bpe_ranks.find(std::make_pair(token_left, token_right));
     if (it == pimpl->bpe_ranks.end()) {
-        return -1;
+        if (!pimpl->bpe_ranks_from_tokens) {
+            return -1;
+        }
+
+        auto token_it = pimpl->token_to_id.find(token_left + token_right);
+        if (token_it == pimpl->token_to_id.end()) {
+            return -1;
+        }
+
+        return token_it->second;
     }
 
     return it->second;

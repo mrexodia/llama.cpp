@@ -304,6 +304,10 @@ struct llm_build_gptneox : public llm_graph_context {
     llm_build_gptneox(const llama_model & model, const llm_graph_params & params);
 };
 
+struct llm_build_talkie : public llm_graph_context {
+    llm_build_talkie(const llama_model & model, const llm_graph_params & params);
+};
+
 struct llm_build_granite : public llm_graph_context {
     llm_build_granite(const llama_model & model, const llm_graph_params & params);
 
