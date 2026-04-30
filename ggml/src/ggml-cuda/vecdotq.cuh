@@ -28,6 +28,23 @@ static __device__ __forceinline__ int get_int_b4(const void * x, const int & i32
     return ((const int *) x)[i32]; // assume at least 4 byte alignment
 }
 
+static __device__ __forceinline__ int q8_1_sum_qs_from_ds(const half2 & ds) {
+    union {
+        half2    h;
+        uint32_t u;
+    } tmp;
+    tmp.h = ds;
+    return (int16_t) (tmp.u >> 16);
+}
+
+static __device__ __forceinline__ float q8_1_d_from_ds(const half2 & ds) {
+    return __low2float(ds);
+}
+
+static __device__ __forceinline__ float q8_1_sum_from_ds(const half2 & ds) {
+    return q8_1_d_from_ds(ds) * q8_1_sum_qs_from_ds(ds);
+}
+
 // q4 contains 8 indices with 4 bit each.
 // This function selects those bytes from table that are at those indices and returns them as int2.
 // The first int contains the bytes with even indices in q4, the second int contains the bytes with odd indices in q4.
@@ -113,7 +130,7 @@ static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
 #define VDR_Q4_0_Q8_1_MMQ  4
 
 template <int vdr> static __device__ __forceinline__ float vec_dot_q4_0_q8_1_impl(
-    const int * v, const int * u, const float & d4, const half2 & ds8) {
+    const int * v, const int * u, const float & d4, const float & d8, const float & s8) {
 
     int sumi = 0;
 
@@ -127,17 +144,15 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q4_0_q8_1_imp
         sumi = ggml_cuda_dp4a(vi1, u[2*i+1], sumi);
     }
 
-    const float2 ds8f = __half22float2(ds8);
-
     // second part effectively subtracts 8 from each quant value
-    return d4 * (sumi * ds8f.x - (8*vdr/QI4_0) * ds8f.y);
+    return d4 * (sumi * d8 - (8*vdr/QI4_0) * s8);
 }
 
 #define VDR_Q4_1_Q8_1_MMVQ 2
 #define VDR_Q4_1_Q8_1_MMQ  4
 
 template <int vdr> static __device__ __forceinline__ float vec_dot_q4_1_q8_1_impl(
-    const int * v, const int * u, const half2 & dm4, const half2 & ds8) {
+    const int * v, const int * u, const half2 & dm4, const float & d8, const float & s8) {
 
     int sumi = 0;
 
@@ -151,16 +166,9 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q4_1_q8_1_imp
         sumi = ggml_cuda_dp4a(vi1, u[2*i+1], sumi);
     }
 
-#ifdef FAST_FP16_AVAILABLE
-    const float2 tmp = __half22float2(__hmul2(dm4, ds8));
-    const float d4d8 = tmp.x;
-    const float m4s8 = tmp.y;
-#else
     const float2 dm4f = __half22float2(dm4);
-    const float2 ds8f = __half22float2(ds8);
-    const float d4d8 = dm4f.x * ds8f.x;
-    const float m4s8 = dm4f.y * ds8f.y;
-#endif // FAST_FP16_AVAILABLE
+    const float d4d8 = dm4f.x * d8;
+    const float m4s8 = dm4f.y * s8;
 
     // scale second part of sum by QI8_1/(vdr * QR4_1) to compensate for multiple threads adding it
     return sumi * d4d8 + m4s8 / (QI8_1 / (vdr * QR4_1));
@@ -170,7 +178,7 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q4_1_q8_1_imp
 #define VDR_Q5_0_Q8_1_MMQ  4
 
 template <int vdr> static __device__ __forceinline__ float vec_dot_q5_0_q8_1_impl(
-    const int * vl, const int * vh, const int * u, const float & d5, const half2 & ds8) {
+    const int * vl, const int * vh, const int * u, const float & d5, const float & d8, const float & s8) {
 
     int sumi = 0;
 
@@ -191,17 +199,16 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q5_0_q8_1_imp
         sumi = ggml_cuda_dp4a(vi1, u[2*i+1], sumi); // SIMD dot product of quantized values
     }
 
-    const float2 ds8f = __half22float2(ds8);
-
-    // second part effectively subtracts 16 from each quant value
-    return d5 * (sumi * ds8f.x - (16*vdr/QI5_0) * ds8f.y);
+    // second part effectively subtracts 16 from each quant value. The q8_1 sum
+    // is reconstructed in FP32 from the int16 sum of quantized values stored in ds.y.
+    return d5 * (sumi * d8 - (16*vdr/QI5_0) * s8);
 }
 
 #define VDR_Q5_1_Q8_1_MMVQ 2
 #define VDR_Q5_1_Q8_1_MMQ  4
 
 template <int vdr> static __device__ __forceinline__ float vec_dot_q5_1_q8_1_impl(
-    const int * vl, const int * vh, const int * u, const half2 & dm5, const half2 & ds8) {
+    const int * vl, const int * vh, const int * u, const half2 & dm5, const float & d8, const float & s8) {
 
     int sumi = 0;
 
@@ -222,16 +229,9 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q5_1_q8_1_imp
         sumi = ggml_cuda_dp4a(vi1, u[2*i+1], sumi); // SIMD dot product of quantized values
     }
 
-#ifdef FAST_FP16_AVAILABLE
-    const float2 tmp = __half22float2(__hmul2(dm5, ds8));
-    const float d5d8 = tmp.x;
-    const float m5s8 = tmp.y;
-#else
     const float2 dm5f = __half22float2(dm5);
-    const float2 ds8f = __half22float2(ds8);
-    const float d5d8 = dm5f.x * ds8f.x;
-    const float m5s8 = dm5f.y * ds8f.y;
-#endif // FAST_FP16_AVAILABLE
+    const float d5d8 = dm5f.x * d8;
+    const float m5s8 = dm5f.y * s8;
 
     // scale second part of sum by QI5_1 / vdr to compensate for multiple threads adding it
     return sumi*d5d8 + m5s8 / (QI5_1 / vdr);
@@ -255,7 +255,7 @@ template <typename T, int vdr> static __device__ __forceinline__ T vec_dot_q8_0_
 }
 
 template <int vdr> static __device__ __forceinline__ float vec_dot_q8_1_q8_1_impl(
-    const int * v, const int * u, const half2 & dm8, const half2 & ds8) {
+    const int * v, const int * u, const half2 & dm8, const float & d8, const float & s8) {
 
     int sumi = 0;
 
@@ -265,16 +265,9 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q8_1_q8_1_imp
         sumi = ggml_cuda_dp4a(v[i], u[i], sumi);
     }
 
-#ifdef FAST_FP16_AVAILABLE
-    const float2 tmp = __half22float2(__hmul2(dm8, ds8));
-    const float d8d8 = tmp.x;
-    const float m8s8 = tmp.y;
-#else
     const float2 dm8f = __half22float2(dm8);
-    const float2 ds8f = __half22float2(ds8);
-    const float d8d8 = dm8f.x * ds8f.x;
-    const float m8s8 = dm8f.y * ds8f.y;
-#endif // FAST_FP16_AVAILABLE
+    const float d8d8 = dm8f.x * d8;
+    const float m8s8 = dm8f.y * s8;
 
     // scale second part of sum by QI8_1/ vdr to compensate for multiple threads adding it
     return sumi*d8d8 + m8s8 / (QI8_1 / vdr);
@@ -543,10 +536,12 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_mmq(
             sumi_d = ggml_cuda_dp4a((v[j] >> (4*i)) & 0x0F0F0F0F, u[i*QI8_1 + j], sumi_d); // SIMD dot product
         }
 
-        const float2 ds8f = __half22float2(ds8[i]);
+        const half2 ds8v = ds8[i];
+        const float d8 = q8_1_d_from_ds(ds8v);
+        const float s8 = q8_1_sum_from_ds(ds8v);
 
-        sumf_d += ds8f.x * (sc[i] * sumi_d);
-        sumf_m += ds8f.y *   m[i]; // sum of q8_1 block * q4_K min val
+        sumf_d += d8 * (sc[i] * sumi_d);
+        sumf_m += s8 *   m[i]; // sum of q8_1 block * q4_K min val
     }
 
     const float2 dm4f = __half22float2(dm4);
@@ -606,10 +601,12 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_mmq(
             sumi_d = ggml_cuda_dp4a(v[i*QI8_1 + j], u[i*QI8_1 + j], sumi_d); // SIMD dot product
         }
 
-        const float2 ds8f = __half22float2(ds8[i]);
+        const half2 ds8v = ds8[i];
+        const float d8 = q8_1_d_from_ds(ds8v);
+        const float s8 = q8_1_sum_from_ds(ds8v);
 
-        sumf_d += ds8f.x * (sc[i] * sumi_d);
-        sumf_m += ds8f.y *   m[i]; // sum of q8_1 block * q4_K min val
+        sumf_d += d8 * (sc[i] * sumi_d);
+        sumf_m += s8 *   m[i]; // sum of q8_1 block * q4_K min val
     }
 
     const float2 dm4f = __half22float2(dm4);
@@ -732,7 +729,11 @@ static __device__ __forceinline__ float vec_dot_q4_0_q8_1(
         u[2*i+1] = get_int_b4(bq8_1->qs, iqs + i + QI4_0);
     }
 
-    return vec_dot_q4_0_q8_1_impl<VDR_Q4_0_Q8_1_MMVQ>(v, u, bq4_0->d, bq8_1->ds);
+    const half2 ds8 = bq8_1->ds;
+    const float d8 = q8_1_d_from_ds(ds8);
+    const float s8 = q8_1_sum_from_ds(ds8);
+
+    return vec_dot_q4_0_q8_1_impl<VDR_Q4_0_Q8_1_MMVQ>(v, u, bq4_0->d, d8, s8);
 }
 
 
@@ -751,7 +752,11 @@ static __device__ __forceinline__ float vec_dot_q4_1_q8_1(
         u[2*i+1] = get_int_b4(bq8_1->qs, iqs + i + QI4_1);
     }
 
-    return vec_dot_q4_1_q8_1_impl<VDR_Q4_1_Q8_1_MMVQ>(v, u, bq4_1->dm, bq8_1->ds);
+    const half2 ds8 = bq8_1->ds;
+    const float d8 = q8_1_d_from_ds(ds8);
+    const float s8 = q8_1_sum_from_ds(ds8);
+
+    return vec_dot_q4_1_q8_1_impl<VDR_Q4_1_Q8_1_MMVQ>(v, u, bq4_1->dm, d8, s8);
 }
 
 static __device__ __forceinline__ float vec_dot_q5_0_q8_1(
@@ -771,7 +776,11 @@ static __device__ __forceinline__ float vec_dot_q5_0_q8_1(
         u[2*i+1] = get_int_b4(bq8_1->qs, iqs + i + QI5_0);
     }
 
-    return vec_dot_q5_0_q8_1_impl<VDR_Q5_0_Q8_1_MMVQ>(vl, vh, u, bq5_0->d, bq8_1->ds);
+    const half2 ds8 = bq8_1->ds;
+    const float d8 = q8_1_d_from_ds(ds8);
+    const float s8 = q8_1_sum_from_ds(ds8);
+
+    return vec_dot_q5_0_q8_1_impl<VDR_Q5_0_Q8_1_MMVQ>(vl, vh, u, bq5_0->d, d8, s8);
 }
 
 static __device__ __forceinline__ float vec_dot_q5_1_q8_1(
@@ -791,7 +800,11 @@ static __device__ __forceinline__ float vec_dot_q5_1_q8_1(
         u[2*i+1] = get_int_b4(bq8_1->qs, iqs + i + QI5_1);
     }
 
-    return vec_dot_q5_1_q8_1_impl<VDR_Q5_1_Q8_1_MMVQ>(vl, vh, u, bq5_1->dm, bq8_1->ds);
+    const half2 ds8 = bq8_1->ds;
+    const float d8 = q8_1_d_from_ds(ds8);
+    const float s8 = q8_1_sum_from_ds(ds8);
+
+    return vec_dot_q5_1_q8_1_impl<VDR_Q5_1_Q8_1_MMVQ>(vl, vh, u, bq5_1->dm, d8, s8);
 }
 
 static __device__ __forceinline__ float vec_dot_q8_0_q8_1(
@@ -1213,8 +1226,8 @@ static __device__ __forceinline__ float vec_dot_iq1_s_q8_1(
 
     const float  d1q   = __half2float(bq1->d) * (((qh >> 11) & 0x0E) + 1);
     const float  delta = -1.0f + IQ1S_DELTA - (qh & 0x8000) * (2.0f*IQ1S_DELTA/0x8000);
-    const float2 ds    = __half22float2(bq8_1[iqs].ds);
-    return d1q * (ds.x*sumi + ds.y*delta);
+    const half2  ds    = bq8_1[iqs].ds;
+    return d1q * (q8_1_d_from_ds(ds)*sumi + q8_1_sum_from_ds(ds)*delta);
 }
 
 #define VDR_IQ1_M_Q8_1_MMVQ 1

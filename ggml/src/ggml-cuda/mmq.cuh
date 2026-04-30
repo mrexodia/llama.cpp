@@ -33,13 +33,14 @@ struct block_q8_1_mmq {
     // To avoid shared memory bank conflicts each block is padded with 16 bytes.
     // This padding is also used to store block scales/partial sums.
     // The scales multiplied with the quantized data are equal to the unquantized values.
-    // The partial sums are obtained by summing up a subgroup of the contained values (prior to quantization)
-    //     and are only needed for performance reasons.
+    // The partial sums are only needed for quant formats with asymmetric/min correction terms.
+    // DS4 stores the exact sum of the quantized int8 values in the upper 16 bits and reconstructs
+    //     the dequantized sum as d*sum_q; D2S6 keeps the old fp16 dequantized partial sums.
     //
     // The exact data stored depends on the x data type.
     union {
         float d4[4];    // 1 32 bit scale per 32 values, stored as d0,d1,d2,d3
-        half2 ds4[4];   // 1 16 bit scale + 1 16 bit partial sum per 32 values, stored as d0,s0,d1,s1,d2,s2,d3,s3
+        half2 ds4[4];   // 1 16 bit scale + 1 int16 quantized sum per 32 values, stored as d0,sq0,d1,sq1,d2,sq2,d3,sq3
         half  d2s6[8];  // 1 16 bit scale per 64 values + 1 16 bit partial sum per 16 values for the first 96 values,
                         //     stored as d0,d1,s1,s2,s3,s4,s5
     };
@@ -498,9 +499,10 @@ static __device__ __forceinline__ void vec_dot_q4_0_q8_1_dp4a(
                 u[0]=tmp0[0]; u[2]=tmp0[1]; u[4]=tmp0[2]; u[6]=tmp0[3];
                 u[1]=tmp1[0]; u[3]=tmp1[1]; u[5]=tmp1[2]; u[7]=tmp1[3];
 
+                const half2 ds8 = y_ds[j*MMQ_TILE_Y_K + k01/QI8_1];
                 sum[j0/nwarps*mmq_y/warp_size + i0/warp_size] += vec_dot_q4_0_q8_1_impl<VDR_Q4_0_Q8_1_MMQ>
                     (&x_qs[i*(MMQ_TILE_NE_K + 1) + k0/QR4_0], u,
-                     x_df[i*(MMQ_TILE_NE_K/QI4_0) + i/QI4_0 + k0/(QR4_0*QI4_0)], y_ds[j*MMQ_TILE_Y_K + k01/QI8_1]);
+                     x_df[i*(MMQ_TILE_NE_K/QI4_0) + i/QI4_0 + k0/(QR4_0*QI4_0)], q8_1_d_from_ds(ds8), q8_1_sum_from_ds(ds8));
             }
         }
     }
@@ -609,9 +611,10 @@ static __device__ __forceinline__ void vec_dot_q4_1_q8_1_dp4a(
                 u[0]=tmp0[0]; u[2]=tmp0[1]; u[4]=tmp0[2]; u[6]=tmp0[3];
                 u[1]=tmp1[0]; u[3]=tmp1[1]; u[5]=tmp1[2]; u[7]=tmp1[3];
 
+                const half2 ds8 = y_ds[j*MMQ_TILE_Y_K + k01/QI8_1];
                 sum[j0/nwarps*mmq_y/warp_size + i0/warp_size] += vec_dot_q4_1_q8_1_impl<VDR_Q4_1_Q8_1_MMQ>
                     (&x_qs[i*(MMQ_TILE_NE_K + 1) + k0/QR4_1], u,
-                     x_dm[i*(MMQ_TILE_NE_K/QI4_1) + i/QI4_1 + k0/(QR4_1*QI4_1)], y_ds[j*MMQ_TILE_Y_K + k01/QI8_1]);
+                     x_dm[i*(MMQ_TILE_NE_K/QI4_1) + i/QI4_1 + k0/(QR4_1*QI4_1)], q8_1_d_from_ds(ds8), q8_1_sum_from_ds(ds8));
             }
         }
     }
@@ -1318,9 +1321,10 @@ static __device__ __forceinline__ void vec_dot_q8_1_q8_1_dp4a(
             for (int i0 = 0; i0 < mmq_y; i0 += warp_size) {
                 const int i = i0 + threadIdx.x;
 
+                const half2 ds8 = y_ds[j*MMQ_TILE_Y_K + k01/QI8_1];
                 sum[j0/nwarps*mmq_y/warp_size + i0/warp_size] += vec_dot_q8_1_q8_1_impl<QR5_1*VDR_Q5_1_Q8_1_MMQ>
                     (&x_qs[i*(2*MMQ_TILE_NE_K + 1) + k0], &y_qs[j*MMQ_TILE_Y_K + k01],
-                    x_dm[i*(MMQ_TILE_NE_K/QI5_1) + i/QI5_1 + k0/QI8_1], y_ds[j*MMQ_TILE_Y_K + k01/QI8_1]);
+                    x_dm[i*(MMQ_TILE_NE_K/QI5_1) + i/QI5_1 + k0/QI8_1], q8_1_d_from_ds(ds8), q8_1_sum_from_ds(ds8));
             }
         }
     }
@@ -1363,7 +1367,8 @@ static __device__ __forceinline__ void vec_dot_q8_1_q8_1_mma(
             load_ldmatrix(B, y_qs + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K);
 
             const int j = j0 + tile_C::get_j(0);
-            const float2 dsB = __half22float2(y_dm[j*MMQ_TILE_Y_K + k01/QI8_1]);
+            const half2 dsB_h = y_dm[j*MMQ_TILE_Y_K + k01/QI8_1];
+            const float2 dsB = make_float2(q8_1_d_from_ds(dsB_h), q8_1_sum_from_ds(dsB_h));
 
 #pragma unroll
             for (int n = 0; n < ntx; ++n) {
@@ -1436,7 +1441,8 @@ static __device__ __forceinline__ void vec_dot_q8_1_q8_1_mma(
             for (int l = 0; l < tile_C::ne/2; ++l) {
                 const int j = j0 + tile_C::get_j(l);
 
-                dsB[l] = __half22float2(y_dm[j*MMQ_TILE_Y_K + k01/QI8_1]);
+                const half2 dsB_h = y_dm[j*MMQ_TILE_Y_K + k01/QI8_1];
+                dsB[l] = make_float2(q8_1_d_from_ds(dsB_h), q8_1_sum_from_ds(dsB_h));
             }
 
 #pragma unroll

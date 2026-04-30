@@ -1,6 +1,16 @@
 #include "quantize.cuh"
 #include <cstdint>
 
+static __device__ __forceinline__ half2 make_q8_1_ds(const float d, const int sum_q) {
+    union {
+        half2    h;
+        uint32_t u;
+    } ds;
+    ds.h = make_half2(d, 0.0f);
+    ds.u = (ds.u & 0x0000FFFFu) | ((uint32_t) (uint16_t) (int16_t) sum_q << 16);
+    return ds.h;
+}
+
 __launch_bounds__(CUDA_QUANTIZE_BLOCK_SIZE, 1)
 static __global__ void quantize_q8_1(
         const float * __restrict__ x, void * __restrict__ vy,
@@ -30,21 +40,20 @@ static __global__ void quantize_q8_1(
 
     const float xi = i0 < ne00 ? x[i03*s03 + i02*s02 + i01*s01 + i00] : 0.0f;
     float amax = fabsf(xi);
-    float sum = xi;
 
     amax = warp_reduce_max<QK8_1>(amax);
-    sum  = warp_reduce_sum<QK8_1>(sum);
 
-    const float  d = amax / 127.0f;
-    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+    const float d = amax / 127.0f;
+    const int q = amax == 0.0f ? 0 : roundf(xi / d);
+    int sum_q = warp_reduce_sum<QK8_1>(q);
 
-    y[ib].qs[iqs] = q;
+    y[ib].qs[iqs] = (int8_t) q;
 
     if (iqs > 0) {
         return;
     }
 
-    y[ib].ds = make_half2(d, sum);
+    y[ib].ds = make_q8_1_ds(d, sum_q);
 }
 
 __device__ __forceinline__ uint8_t compute_e8m0_scale(float amax) {
@@ -313,8 +322,8 @@ static __global__ void quantize_mmq_q8_1(
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
     }
 
-    float sum;
-    if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
+    float sum = 0.0f;
+    if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
         sum = xi.x + xi.y + xi.z + xi.w;
 
         // Calculate sums across vals_per_sum/4 threads.
@@ -324,12 +333,23 @@ static __global__ void quantize_mmq_q8_1(
         }
     }
 
-    const float d_inv = 127.0f / amax;
+    const float d_inv = amax == 0.0f ? 0.0f : 127.0f / amax;
     char4 q;
-    q.x = roundf(xi.x*d_inv);
-    q.y = roundf(xi.y*d_inv);
-    q.z = roundf(xi.z*d_inv);
-    q.w = roundf(xi.w*d_inv);
+    q.x = amax == 0.0f ? 0 : roundf(xi.x*d_inv);
+    q.y = amax == 0.0f ? 0 : roundf(xi.y*d_inv);
+    q.z = amax == 0.0f ? 0 : roundf(xi.z*d_inv);
+    q.w = amax == 0.0f ? 0 : roundf(xi.w*d_inv);
+
+    int sum_q = 0;
+    if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
+        sum_q = q.x + q.y + q.z + q.w;
+
+        // Calculate quantized sums across vals_per_sum/4 threads.
+#pragma unroll
+        for (int offset = vals_per_sum/8; offset > 0; offset >>= 1) {
+            sum_q += __shfl_xor_sync(0xFFFFFFFF, sum_q, offset, WARP_SIZE);
+        }
+    }
 
     // Write back 4 int8 values as a single 32 bit value for better memory bandwidth:
     char4 * yqs4 = (char4 *) y[ib].qs;
@@ -346,7 +366,7 @@ static __global__ void quantize_mmq_q8_1(
             return;
         }
 
-        const float d = 1.0f / d_inv;
+        const float d = amax == 0.0f ? 0.0f : 1.0f / d_inv;
 
         y[ib].d2s6[iqs/64] = d;
 
@@ -357,10 +377,10 @@ static __global__ void quantize_mmq_q8_1(
         return;
     }
 
-    const float d = 1.0f / d_inv;
+    const float d = amax == 0.0f ? 0.0f : 1.0f / d_inv;
 
     if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
-        y[ib].ds4[iqs/32] = make_half2(d, sum);
+        y[ib].ds4[iqs/32] = make_q8_1_ds(d, sum_q);
     } else {
         y[ib].d4[iqs/32]  = d;
     }
