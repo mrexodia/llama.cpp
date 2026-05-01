@@ -20,6 +20,7 @@ add_library(llama
             llama-grammar.cpp
             llama-graph.cpp
             llama-graph-builder-plugin.cpp
+            llama-graph-builder-registry.cpp
             llama-hparams.cpp
             llama-impl.cpp
             llama-io.cpp

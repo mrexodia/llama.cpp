@@ -2,6 +2,8 @@
 
 #include "llama-arch.h"
 #include "llama-ext.h"
+#include "llama-graph-builder-plugin.h"
+#include "llama-graph-builder-registry.h"
 #include "llama-hparams.h"
 #include "llama-impl.h"
 #include "llama-mmap.h"
@@ -3007,6 +3009,10 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
 
     LLAMA_LOG_INFO("%s: loading model tensors, this can take a while... (mmap = %s, direct_io = %s)\n",
         __func__, ml.use_mmap ? "true" : "false", ml.use_direct_io ? "true" : "false");
+
+    if (!llama_graph_builder_plugin_declare_model(*this)) {
+        throw std::runtime_error("custom architecture plugin model declaration failed");
+    }
 
     // build a list of buffer types for the CPU and GPU devices
     pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts, params.no_host);
@@ -7949,6 +7955,110 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
             }
             if (!layer.ssm_beta_in_s && layer.ssm_beta) {
                 layer.ssm_beta_in_s = create_tensor(tn(LLM_TENSOR_SSM_BETA, "input_scale", i), {1}, TENSOR_NOT_REQUIRED);
+            }
+        }
+
+        if (custom_tensors && !custom_tensors->empty()) {
+            auto find_created_tensor = [&](const std::string & name) -> ggml_tensor * {
+                for (auto & ctx_it : ml.ctx_map) {
+                    if (ggml_tensor * t = ggml_get_tensor(ctx_it.second.get(), name.c_str())) {
+                        return t;
+                    }
+                }
+                return nullptr;
+            };
+
+            auto lgb_layer_to_llm = [](lgb_tensor_layer_role role) -> llm_tensor_layer {
+                switch (role) {
+                    case LGB_TENSOR_LAYER_INPUT:     return LLM_TENSOR_LAYER_INPUT;
+                    case LGB_TENSOR_LAYER_REPEATING: return LLM_TENSOR_LAYER_REPEATING;
+                    case LGB_TENSOR_LAYER_OUTPUT:    return LLM_TENSOR_LAYER_OUTPUT;
+                }
+                GGML_ABORT("invalid custom tensor layer role %d", (int) role);
+            };
+
+            auto lgb_op_to_ggml = [](lgb_op_hint op) -> ggml_op {
+                switch (op) {
+                    case LGB_OP_HINT_NONE:     return GGML_OP_NONE;
+                    case LGB_OP_HINT_GET_ROWS: return GGML_OP_GET_ROWS;
+                    case LGB_OP_HINT_MUL_MAT:  return GGML_OP_MUL_MAT;
+                    case LGB_OP_HINT_MUL:      return GGML_OP_MUL;
+                    case LGB_OP_HINT_ADD:      return GGML_OP_ADD;
+                }
+                GGML_ABORT("invalid custom tensor op hint %d", (int) op);
+            };
+
+            auto shape_to_vec = [](const lgb_shape_desc & shape) -> std::vector<int64_t> {
+                std::vector<int64_t> ne;
+                ne.reserve(shape.n_dims);
+                for (uint32_t i = 0; i < shape.n_dims; ++i) {
+                    ne.push_back(shape.ne[i]);
+                }
+                return ne;
+            };
+
+            auto check_created_shape = [&](const llama_graph_builder_tensor_decl & tensor_decl, const ggml_tensor * tensor) {
+                const std::vector<int64_t> ne = shape_to_vec(tensor_decl.decl.shape);
+                bool ok = true;
+                for (size_t i = 0; i < GGML_MAX_DIMS; ++i) {
+                    const int64_t expected = i < ne.size() ? ne[i] : 1;
+                    if (tensor->ne[i] != expected) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) {
+                    throw std::runtime_error(format("custom tensor declaration for '%s' has wrong shape; expected %s, got %s",
+                                tensor_decl.name.c_str(),
+                                llama_format_tensor_shape(ne).c_str(),
+                                llama_format_tensor_shape(tensor).c_str()));
+                }
+            };
+
+            auto create_custom_tensor = [&](llama_graph_builder_tensor_decl & tensor_decl) -> ggml_tensor * {
+                const auto & decl = tensor_decl.decl;
+                const int flags = decl.required == LGB_TENSOR_OPTIONAL ? TENSOR_NOT_REQUIRED : 0;
+                const int bid = tensor_decl.layer;
+
+                const buft_list_t * buft_list_layer = nullptr;
+                if (decl.role == LGB_TENSOR_LAYER_REPEATING) {
+                    if (bid < 0 || bid >= (int) pimpl->dev_layer.size()) {
+                        throw std::runtime_error(format("custom tensor '%s' has invalid layer index %d",
+                                    tensor_decl.name.c_str(), bid));
+                    }
+                    buft_list_layer = pimpl->dev_layer.at(bid).buft_list;
+                }
+
+                const llm_tensor_layer layer = lgb_layer_to_llm(decl.role);
+                const ggml_op op = lgb_op_to_ggml(decl.op_hint);
+
+                switch (decl.shape.n_dims) {
+                    case 1:
+                        return ml.create_tensor_custom(hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list,
+                                buft_list_layer, tensor_decl.name, { decl.shape.ne[0] }, flags, layer, op, bid);
+                    case 2:
+                        return ml.create_tensor_custom(hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list,
+                                buft_list_layer, tensor_decl.name, { decl.shape.ne[0], decl.shape.ne[1] }, flags, layer, op, bid);
+                    case 3:
+                        return ml.create_tensor_custom(hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list,
+                                buft_list_layer, tensor_decl.name, { decl.shape.ne[0], decl.shape.ne[1], decl.shape.ne[2] }, flags, layer, op, bid);
+                    case 4:
+                        return ml.create_tensor_custom(hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list,
+                                buft_list_layer, tensor_decl.name, { decl.shape.ne[0], decl.shape.ne[1], decl.shape.ne[2], decl.shape.ne[3] }, flags, layer, op, bid);
+                    default:
+                        throw std::runtime_error(format("custom tensor '%s' has invalid dimension count %u",
+                                    tensor_decl.name.c_str(), decl.shape.n_dims));
+                }
+            };
+
+            for (auto & tensor_decl : custom_tensors->tensors) {
+                if (ggml_tensor * existing = find_created_tensor(tensor_decl.name)) {
+                    check_created_shape(tensor_decl, existing);
+                    tensor_decl.tensor = existing;
+                    continue;
+                }
+
+                tensor_decl.tensor = create_custom_tensor(tensor_decl);
             }
         }
     }

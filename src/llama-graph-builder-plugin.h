@@ -1,5 +1,7 @@
 #pragma once
 
+struct llama_model;
+
 // Loads the explicitly requested development custom-architecture plugin, if any.
 //
 // The plugin path is read once from LLAMA_CUSTOM_ARCH_PLUGIN. If the variable is
@@ -8,3 +10,10 @@
 // loaded until process shutdown. Returns false when the requested plugin cannot
 // be initialized.
 bool llama_graph_builder_plugin_load_from_env();
+
+// Runs the optional model declaration phase for the loaded plugin.
+//
+// If no plugin is loaded or the plugin does not export lgb_plugin_declare_model,
+// this function is a no-op and returns true. On success, declared tensors are
+// stored on model.custom_tensors.
+bool llama_graph_builder_plugin_declare_model(llama_model & model);

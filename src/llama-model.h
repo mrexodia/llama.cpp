@@ -15,6 +15,7 @@
 #include <vector>
 
 struct llama_cparams;
+struct llama_graph_builder_registry;
 struct llama_ubatch;
 struct llama_model_loader;
 
@@ -569,6 +570,9 @@ struct llama_model {
 
     // list of devices used in this model
     std::vector<llama_device> devices;
+
+    // generic custom architecture tensor declarations and loaded tensors
+    std::unique_ptr<llama_graph_builder_registry> custom_tensors;
 
     // for quantize-stats only
     std::vector<std::pair<std::string, struct ggml_tensor *>> tensors_by_name;

@@ -197,6 +197,12 @@ The declaration should provide enough information to approximate `LLM_TENSOR_INF
 
 Do not try to solve all placement details in Phase 2. Capture the data needed to improve it later.
 
+## Implementation notes
+
+When the declaration API is added to `lgb_api`, bump `LGB_ABI_VERSION` so older Phase 1-only binaries fail the handshake clearly instead of seeing a shorter API table. The native loader may treat `lgb_plugin_declare_model` as optional so Phase 1 smoke plugins can still be useful when rebuilt against the current header.
+
+The first host implementation stores declarations in `llama_model::custom_tensors`. If a declared tensor was already created by the native architecture path, the registry points at that tensor after validating the declared shape. If it was not created natively, the host creates it from the declaration before `done_getting_tensors()` so extra GGUF tensors can be accounted for without architecture-specific fields.
+
 ## Deliverables
 
 - [ ] Plugin `lgb_plugin_declare_model` symbol resolved and called.
