@@ -6,8 +6,12 @@
 extern "C" {
 #endif
 
-#define LGB_ABI_VERSION 4u
+#define LGB_ABI_VERSION 5u
 #define LGB_HPARAM_LAYER_GLOBAL UINT32_MAX
+
+#define LGB_LIMIT_MAX_TENSOR_NAME 4096u
+#define LGB_LIMIT_MAX_PATTERN_LEN 4096u
+#define LGB_LIMIT_MAX_LOG_LEN     (64u*1024u)
 
 typedef uint32_t lgb_context;
 typedef uint32_t lgb_tensor;
@@ -19,7 +23,13 @@ typedef enum lgb_status {
     LGB_OK = 0,
     LGB_ERR_UNSUPPORTED_ABI = 1,
     LGB_ERR_INVALID_ARGUMENT = 2,
-    LGB_ERR_INTERNAL = 3,
+    LGB_ERR_INVALID_CONTEXT = 3,
+    LGB_ERR_INVALID_HANDLE = 4,
+    LGB_ERR_MISSING_TENSOR = 5,
+    LGB_ERR_SHAPE_MISMATCH = 6,
+    LGB_ERR_UNSUPPORTED_OP = 7,
+    LGB_ERR_LIMIT_EXCEEDED = 8,
+    LGB_ERR_INTERNAL = 9,
 } lgb_status;
 
 typedef enum lgb_log_level {
@@ -78,6 +88,8 @@ typedef struct lgb_api {
     uint32_t abi_version;
 
     void (*log)(lgb_context ctx, lgb_log_level level, const char * msg, uint32_t len);
+    void (*set_error)(lgb_context ctx, const char * msg, uint32_t len);
+    int  (*has_error)(lgb_context ctx);
 
     int (*declare_tensor)(lgb_context ctx, const char * name, uint32_t name_len, const lgb_tensor_decl * decl);
     int (*declare_tensor_0)(lgb_context ctx, const char * name, uint32_t name_len, const lgb_tensor_decl * decl);

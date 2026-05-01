@@ -105,6 +105,18 @@ linear during declare_model -> error
 return_logits during declare_model -> error
 ```
 
+## Initial enforced limits
+
+The prototype ABI currently exposes these constants in `llama-graph-builder-api.h`:
+
+```c
+#define LGB_LIMIT_MAX_TENSOR_NAME 4096u
+#define LGB_LIMIT_MAX_PATTERN_LEN 4096u
+#define LGB_LIMIT_MAX_LOG_LEN     (64u*1024u)
+```
+
+Handle `0` is invalid for tensor and value handles. Host callbacks set a per-context error string and handle-returning callbacks return `0` on failure.
+
 ## Bad-plugin tests
 
 Add small tests or manual test plugins for:

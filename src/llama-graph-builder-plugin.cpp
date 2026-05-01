@@ -34,15 +34,21 @@ constexpr const char * LGB_PLUGIN_INIT_SYMBOL = "lgb_plugin_init";
 constexpr const char * LGB_PLUGIN_DECLARE_MODEL_SYMBOL = "lgb_plugin_declare_model";
 constexpr const char * LGB_PLUGIN_BUILD_GRAPH_SYMBOL = "lgb_plugin_build_graph";
 constexpr const char * LGB_PLUGIN_BUILD_GRAPH_ENV_VAR = "LLAMA_CUSTOM_ARCH_PLUGIN_BUILD";
-constexpr uint32_t LGB_PLUGIN_LOG_MAX_LEN = 64u * 1024u;
-constexpr uint32_t LGB_PLUGIN_MAX_NAME_LEN = 4096u;
-constexpr uint32_t LGB_PLUGIN_MAX_PATTERN_LEN = 4096u;
+constexpr uint32_t LGB_PLUGIN_LOG_MAX_LEN = LGB_LIMIT_MAX_LOG_LEN;
+constexpr uint32_t LGB_PLUGIN_MAX_NAME_LEN = LGB_LIMIT_MAX_TENSOR_NAME;
+constexpr uint32_t LGB_PLUGIN_MAX_PATTERN_LEN = LGB_LIMIT_MAX_PATTERN_LEN;
 
 const char * lgb_status_name(int status) {
     switch (status) {
         case LGB_OK:                      return "LGB_OK";
         case LGB_ERR_UNSUPPORTED_ABI:     return "LGB_ERR_UNSUPPORTED_ABI";
         case LGB_ERR_INVALID_ARGUMENT:    return "LGB_ERR_INVALID_ARGUMENT";
+        case LGB_ERR_INVALID_CONTEXT:     return "LGB_ERR_INVALID_CONTEXT";
+        case LGB_ERR_INVALID_HANDLE:      return "LGB_ERR_INVALID_HANDLE";
+        case LGB_ERR_MISSING_TENSOR:      return "LGB_ERR_MISSING_TENSOR";
+        case LGB_ERR_SHAPE_MISMATCH:      return "LGB_ERR_SHAPE_MISMATCH";
+        case LGB_ERR_UNSUPPORTED_OP:      return "LGB_ERR_UNSUPPORTED_OP";
+        case LGB_ERR_LIMIT_EXCEEDED:      return "LGB_ERR_LIMIT_EXCEEDED";
         case LGB_ERR_INTERNAL:            return "LGB_ERR_INTERNAL";
         default:                          return "unknown status";
     }
@@ -132,6 +138,30 @@ void lgb_set_error_locked(lgb_host_context & hctx, const std::string & error) {
     if (hctx.error.empty()) {
         hctx.error = error;
     }
+}
+
+void lgb_set_error(lgb_context ctx, const char * msg, uint32_t len) {
+    if (msg == nullptr && len != 0) {
+        return;
+    }
+    if (len > LGB_PLUGIN_MAX_NAME_LEN) {
+        len = LGB_PLUGIN_MAX_NAME_LEN;
+    }
+
+    const std::string text = msg ? std::string(msg, msg + len) : std::string();
+
+    std::lock_guard<std::mutex> lock(lgb_context_mutex());
+    if (auto * hctx = lgb_get_context_locked(ctx)) {
+        lgb_set_error_locked(*hctx, text);
+    }
+}
+
+int lgb_has_error(lgb_context ctx) {
+    std::lock_guard<std::mutex> lock(lgb_context_mutex());
+    if (auto * hctx = lgb_get_context_locked(ctx)) {
+        return !hctx->error.empty();
+    }
+    return 1;
 }
 
 lgb_context lgb_context_create_id_locked() {
@@ -240,8 +270,11 @@ int lgb_declare_tensor_impl(lgb_context ctx, const char * name, uint32_t name_le
     if (name == nullptr) {
         return LGB_ERR_INVALID_ARGUMENT;
     }
-    if (name_len == 0 || name_len > LGB_PLUGIN_MAX_NAME_LEN) {
+    if (name_len == 0) {
         return LGB_ERR_INVALID_ARGUMENT;
+    }
+    if (name_len > LGB_PLUGIN_MAX_NAME_LEN) {
+        return LGB_ERR_LIMIT_EXCEEDED;
     }
 
     std::string name_str(name, name + name_len);
@@ -249,11 +282,11 @@ int lgb_declare_tensor_impl(lgb_context ctx, const char * name, uint32_t name_le
 
     lgb_host_context * hctx = lgb_get_context_locked(ctx);
     if (hctx == nullptr || hctx->registry == nullptr) {
-        return LGB_ERR_INVALID_ARGUMENT;
+        return LGB_ERR_INVALID_CONTEXT;
     }
     if (hctx->phase != lgb_host_phase::declare) {
         lgb_set_error_locked(*hctx, "declare_tensor called outside declaration phase");
-        return LGB_ERR_INVALID_ARGUMENT;
+        return LGB_ERR_INVALID_CONTEXT;
     }
 
     std::string error;
@@ -942,6 +975,8 @@ public:
         api = {};
         api.abi_version = LGB_ABI_VERSION;
         api.log = lgb_host_log;
+        api.set_error = lgb_set_error;
+        api.has_error = lgb_has_error;
         api.declare_tensor = lgb_declare_tensor;
         api.declare_tensor_0 = lgb_declare_tensor_0;
         api.declare_tensor_1 = lgb_declare_tensor_1;
