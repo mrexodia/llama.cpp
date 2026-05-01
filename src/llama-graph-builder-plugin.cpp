@@ -464,7 +464,7 @@ lgb_value lgb_add_value_handle_locked(lgb_host_context & hctx, ggml_tensor * val
     return (lgb_value) (hctx.value_handles.size() - 1);
 }
 
-lgb_tensor lgb_tensor_by_name(lgb_context ctx, const std::string & name) {
+lgb_tensor lgb_tensor_by_name(lgb_context ctx, const std::string & name, bool required) {
     std::lock_guard<std::mutex> lock(lgb_context_mutex());
 
     lgb_host_context * hctx = lgb_get_context_locked(ctx);
@@ -482,7 +482,9 @@ lgb_tensor lgb_tensor_by_name(lgb_context ctx, const std::string & name) {
         tensor = const_cast<ggml_tensor *>(hctx->model->get_tensor(name.c_str()));
     }
     if (tensor == nullptr) {
-        lgb_set_error_locked(*hctx, "missing tensor '" + name + "'");
+        if (required) {
+            lgb_set_error_locked(*hctx, "missing tensor '" + name + "'");
+        }
         return 0;
     }
 
@@ -493,7 +495,7 @@ lgb_tensor lgb_tensor_0(lgb_context ctx, const char * name, uint32_t name_len) {
     if (name == nullptr || name_len == 0 || name_len > LGB_PLUGIN_MAX_NAME_LEN) {
         return 0;
     }
-    return lgb_tensor_by_name(ctx, std::string(name, name + name_len));
+    return lgb_tensor_by_name(ctx, std::string(name, name + name_len), true);
 }
 
 lgb_tensor lgb_tensor_1(lgb_context ctx, const char * pattern, uint32_t pattern_len, uint32_t i) {
@@ -506,7 +508,7 @@ lgb_tensor lgb_tensor_1(lgb_context ctx, const char * pattern, uint32_t pattern_
         }
         return 0;
     }
-    return lgb_tensor_by_name(ctx, name);
+    return lgb_tensor_by_name(ctx, name, true);
 }
 
 lgb_tensor lgb_tensor_2(lgb_context ctx, const char * pattern, uint32_t pattern_len, uint32_t i, uint32_t j) {
@@ -519,7 +521,29 @@ lgb_tensor lgb_tensor_2(lgb_context ctx, const char * pattern, uint32_t pattern_
         }
         return 0;
     }
-    return lgb_tensor_by_name(ctx, name);
+    return lgb_tensor_by_name(ctx, name, true);
+}
+
+lgb_tensor lgb_tensor_optional_0(lgb_context ctx, const char * name, uint32_t name_len) {
+    if (name == nullptr || name_len == 0 || name_len > LGB_PLUGIN_MAX_NAME_LEN) {
+        return 0;
+    }
+    return lgb_tensor_by_name(ctx, std::string(name, name + name_len), false);
+}
+
+lgb_tensor lgb_tensor_optional_1(lgb_context ctx, const char * pattern, uint32_t pattern_len, uint32_t i) {
+    std::string name;
+    std::string error;
+    if (!lgb_format_pattern(pattern, pattern_len, { i }, name, error)) {
+        return 0;
+    }
+    return lgb_tensor_by_name(ctx, name, false);
+}
+
+int lgb_tensor_is_valid(lgb_context ctx, lgb_tensor tensor_handle) {
+    std::lock_guard<std::mutex> lock(lgb_context_mutex());
+    lgb_host_context * hctx = lgb_get_context_locked(ctx);
+    return hctx != nullptr && tensor_handle != 0 && tensor_handle < hctx->tensor_handles.size() && hctx->tensor_handles[tensor_handle] != nullptr;
 }
 
 lgb_value lgb_tensor_value(lgb_context ctx, lgb_tensor tensor_handle) {
@@ -593,6 +617,22 @@ lgb_value lgb_rms_norm(lgb_context ctx, lgb_value x_handle, lgb_f32 eps) {
         return 0;
     }
     return lgb_add_value_handle_locked(*hctx, ggml_rms_norm(hctx->graph->ctx0, x, lgb_f32_to_float(eps)));
+}
+
+lgb_value lgb_rms_norm_w(lgb_context ctx, lgb_value x_handle, lgb_tensor weight_handle, lgb_f32 eps) {
+    std::lock_guard<std::mutex> lock(lgb_context_mutex());
+    lgb_host_context * hctx = lgb_get_context_locked(ctx);
+    if (hctx == nullptr || !lgb_is_build_context_locked(*hctx, "rms_norm_w")) {
+        return 0;
+    }
+    ggml_tensor * x = lgb_get_value_handle_locked(*hctx, x_handle, "rms_norm_w");
+    ggml_tensor * weight = lgb_get_tensor_handle_locked(*hctx, weight_handle, "rms_norm_w");
+    if (x == nullptr || weight == nullptr) {
+        return 0;
+    }
+    ggml_tensor * cur = ggml_rms_norm(hctx->graph->ctx0, x, lgb_f32_to_float(eps));
+    cur = ggml_mul(hctx->graph->ctx0, cur, weight);
+    return lgb_add_value_handle_locked(*hctx, cur);
 }
 
 lgb_value lgb_reshape_3d(lgb_context ctx, lgb_value x_handle, int64_t ne0, int64_t ne1, int64_t ne2) {
@@ -674,6 +714,23 @@ lgb_value lgb_get_rows(lgb_context ctx, lgb_value x_handle, lgb_value rows_handl
         return 0;
     }
     return lgb_add_value_handle_locked(*hctx, ggml_get_rows(hctx->graph->ctx0, x, rows));
+}
+
+lgb_value lgb_rope_ext(lgb_context ctx, lgb_value x_handle, lgb_value pos_handle, uint32_t n_rot) {
+    std::lock_guard<std::mutex> lock(lgb_context_mutex());
+    lgb_host_context * hctx = lgb_get_context_locked(ctx);
+    if (hctx == nullptr || !lgb_is_build_context_locked(*hctx, "rope_ext")) {
+        return 0;
+    }
+    ggml_tensor * x = lgb_get_value_handle_locked(*hctx, x_handle, "rope_ext");
+    ggml_tensor * pos = lgb_get_value_handle_locked(*hctx, pos_handle, "rope_ext");
+    if (x == nullptr || pos == nullptr) {
+        return 0;
+    }
+    llm_graph_context & g = *hctx->graph;
+    return lgb_add_value_handle_locked(*hctx, ggml_rope_ext(
+                g.ctx0, x, pos, nullptr, (int) n_rot, g.rope_type, g.n_ctx_orig,
+                g.freq_base, g.freq_scale, g.ext_factor, g.attn_factor, g.beta_fast, g.beta_slow));
 }
 
 lgb_value lgb_rope_ext_back(lgb_context ctx, lgb_value x_handle, lgb_value pos_handle, uint32_t n_rot) {
@@ -986,18 +1043,23 @@ public:
         api.tensor_0 = lgb_tensor_0;
         api.tensor_1 = lgb_tensor_1;
         api.tensor_2 = lgb_tensor_2;
+        api.tensor_optional_0 = lgb_tensor_optional_0;
+        api.tensor_optional_1 = lgb_tensor_optional_1;
+        api.tensor_is_valid = lgb_tensor_is_valid;
         api.tensor_value = lgb_tensor_value;
         api.input_embedding = lgb_input_embedding;
         api.input_pos = lgb_input_pos;
         api.input_out_ids = lgb_input_out_ids;
         api.linear = lgb_linear;
         api.rms_norm = lgb_rms_norm;
+        api.rms_norm_w = lgb_rms_norm_w;
         api.reshape_3d = lgb_reshape_3d;
         api.cast_f32 = lgb_cast_f32;
         api.add = lgb_add;
         api.mul = lgb_mul;
         api.silu = lgb_silu;
         api.get_rows = lgb_get_rows;
+        api.rope_ext = lgb_rope_ext;
         api.rope_ext_back = lgb_rope_ext_back;
         api.self_attn_kv = lgb_self_attn_kv;
         api.apply_cvec = lgb_apply_cvec;

@@ -6,7 +6,7 @@
 extern "C" {
 #endif
 
-#define LGB_ABI_VERSION 5u
+#define LGB_ABI_VERSION 6u
 #define LGB_HPARAM_LAYER_GLOBAL UINT32_MAX
 
 #define LGB_LIMIT_MAX_TENSOR_NAME 4096u
@@ -104,6 +104,9 @@ typedef struct lgb_api {
     lgb_tensor (*tensor_0)(lgb_context ctx, const char * name, uint32_t name_len);
     lgb_tensor (*tensor_1)(lgb_context ctx, const char * pattern, uint32_t pattern_len, uint32_t i);
     lgb_tensor (*tensor_2)(lgb_context ctx, const char * pattern, uint32_t pattern_len, uint32_t i, uint32_t j);
+    lgb_tensor (*tensor_optional_0)(lgb_context ctx, const char * name, uint32_t name_len);
+    lgb_tensor (*tensor_optional_1)(lgb_context ctx, const char * pattern, uint32_t pattern_len, uint32_t i);
+    int        (*tensor_is_valid)(lgb_context ctx, lgb_tensor tensor);
     lgb_value  (*tensor_value)(lgb_context ctx, lgb_tensor tensor);
 
     lgb_value (*input_embedding)(lgb_context ctx, lgb_tensor tok_embd);
@@ -112,12 +115,14 @@ typedef struct lgb_api {
 
     lgb_value (*linear)(lgb_context ctx, lgb_tensor weight, lgb_value x);
     lgb_value (*rms_norm)(lgb_context ctx, lgb_value x, lgb_f32 eps);
+    lgb_value (*rms_norm_w)(lgb_context ctx, lgb_value x, lgb_tensor weight, lgb_f32 eps);
     lgb_value (*reshape_3d)(lgb_context ctx, lgb_value x, int64_t ne0, int64_t ne1, int64_t ne2);
     lgb_value (*cast_f32)(lgb_context ctx, lgb_value x);
     lgb_value (*add)(lgb_context ctx, lgb_value a, lgb_value b);
     lgb_value (*mul)(lgb_context ctx, lgb_value a, lgb_value b);
     lgb_value (*silu)(lgb_context ctx, lgb_value x);
     lgb_value (*get_rows)(lgb_context ctx, lgb_value x, lgb_value rows);
+    lgb_value (*rope_ext)(lgb_context ctx, lgb_value x, lgb_value pos, uint32_t n_rot);
     lgb_value (*rope_ext_back)(lgb_context ctx, lgb_value x, lgb_value pos, uint32_t n_rot);
     lgb_value (*self_attn_kv)(lgb_context ctx, uint32_t layer, lgb_value q, lgb_value k, lgb_value v, lgb_tensor wo, lgb_f32 scale);
     lgb_value (*apply_cvec)(lgb_context ctx, lgb_value x, uint32_t layer);

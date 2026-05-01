@@ -74,6 +74,26 @@ cont
 
 Add only what the port needs.
 
+## Initial implemented helpers
+
+The first expansion adds the generic helpers needed by a dense decoder port:
+
+```c
+lgb_value (*rms_norm_w)(lgb_context ctx, lgb_value x, lgb_tensor weight, lgb_f32 eps);
+lgb_tensor (*tensor_optional_0)(lgb_context ctx, const char * name, uint32_t name_len);
+lgb_tensor (*tensor_optional_1)(lgb_context ctx, const char * pattern, uint32_t pattern_len, uint32_t i);
+int        (*tensor_is_valid)(lgb_context ctx, lgb_tensor tensor);
+lgb_value (*rope_ext)(lgb_context ctx, lgb_value x, lgb_value pos, uint32_t n_rot);
+```
+
+A first dense LLaMA-like example plugin lives at:
+
+```text
+examples/custom-graph-builder/llama-dense-plugin/llama_dense_plugin.cpp
+```
+
+It intentionally targets the simplest dense decoder path and documents unsupported variants in its README.
+
 ## Validation
 
 Use the Phase 3.5 dump/diff tools:
