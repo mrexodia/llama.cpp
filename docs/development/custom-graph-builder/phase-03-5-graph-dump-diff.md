@@ -203,6 +203,16 @@ llama-graph-diff native.json plugin.json
 
 For early development, internal tests or debug flags are enough. Do not block on polished CLI UX.
 
+Initial debug flags:
+
+```text
+LLAMA_CUSTOM_ARCH_TENSOR_DUMP_JSON=/path/to/tensors.json
+LLAMA_GRAPH_DUMP_JSON=/path/to/graph.json
+LLAMA_GRAPH_DUMP_DOT=/path/to/graph.dot
+```
+
+The JSON graph dump is canonicalized enough for early diffs: it excludes pointers and includes node ids, names, ops, dtypes, shapes, source node ids or source tensor names, view metadata, and op parameters.
+
 ## Deliverables
 
 - [ ] Tensor declaration dump.

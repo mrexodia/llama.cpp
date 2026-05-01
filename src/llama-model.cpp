@@ -4,6 +4,7 @@
 #include "llama-ext.h"
 #include "llama-graph-builder-plugin.h"
 #include "llama-graph-builder-registry.h"
+#include "llama-graph-dump.h"
 #include "llama-hparams.h"
 #include "llama-impl.h"
 #include "llama-mmap.h"
@@ -25,8 +26,10 @@
 #include <cassert>
 #include <cfloat>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <cmath>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <numeric>
@@ -8060,6 +8063,19 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
 
                 tensor_decl.tensor = create_custom_tensor(tensor_decl);
             }
+
+            if (const char * path = std::getenv("LLAMA_CUSTOM_ARCH_TENSOR_DUMP_JSON")) {
+                std::ofstream out(path, std::ios::binary);
+                if (!out) {
+                    LLAMA_LOG_ERROR("%s: failed to open custom tensor declaration dump '%s'\n", __func__, path);
+                } else {
+                    const std::string json = custom_tensors->dump_json();
+                    out.write(json.data(), (std::streamsize) json.size());
+                    if (!out) {
+                        LLAMA_LOG_ERROR("%s: failed to write custom tensor declaration dump '%s'\n", __func__, path);
+                    }
+                }
+            }
         }
     }
 
@@ -8723,7 +8739,8 @@ struct llm_build_custom_graph_plugin : public llm_graph_context {
 ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     std::unique_ptr<llm_graph_context> llm;
 
-    if (llama_graph_builder_plugin_build_graph_enabled()) {
+    const bool use_custom_graph_plugin = llama_graph_builder_plugin_build_graph_enabled();
+    if (use_custom_graph_plugin) {
         LLAMA_LOG_WARN("%s: custom architecture plugin graph building is enabled; native architecture builder is being bypassed for development\n", __func__);
         llm = std::make_unique<llm_build_custom_graph_plugin>(*this, params);
     } else switch (arch) {
@@ -9244,6 +9261,13 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     llm->build_dense_out(dense_2_out_layers, dense_2_out_layers_b, dense_3_out_layers);
 
     llm->res->set_outputs();
+
+    if (const char * path = std::getenv("LLAMA_GRAPH_DUMP_JSON")) {
+        llama_graph_dump_json_to_file(llm->res->get_gf(), params, use_custom_graph_plugin ? "plugin" : "native", path);
+    }
+    if (const char * path = std::getenv("LLAMA_GRAPH_DUMP_DOT")) {
+        llama_graph_dump_dot_to_file(llm->res->get_gf(), path);
+    }
 
     return llm->res->get_gf();
 }

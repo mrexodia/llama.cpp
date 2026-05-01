@@ -6,7 +6,7 @@
 extern "C" {
 #endif
 
-#define LGB_ABI_VERSION 3u
+#define LGB_ABI_VERSION 4u
 #define LGB_HPARAM_LAYER_GLOBAL UINT32_MAX
 
 typedef uint32_t lgb_context;
@@ -112,6 +112,7 @@ typedef struct lgb_api {
 
     void (*return_embd)(lgb_context ctx, lgb_value x);
     void (*return_logits)(lgb_context ctx, lgb_value x);
+    void (*mark)(lgb_context ctx, lgb_value value, const char * name, uint32_t name_len, int32_t layer);
 
     lgb_f32 (*f32_from_bits)(uint32_t bits);
     lgb_f32 (*f32_rsqrt_u32)(lgb_context ctx, uint32_t x);

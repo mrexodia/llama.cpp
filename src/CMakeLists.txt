@@ -21,6 +21,7 @@ add_library(llama
             llama-graph.cpp
             llama-graph-builder-plugin.cpp
             llama-graph-builder-registry.cpp
+            llama-graph-dump.cpp
             llama-hparams.cpp
             llama-impl.cpp
             llama-io.cpp

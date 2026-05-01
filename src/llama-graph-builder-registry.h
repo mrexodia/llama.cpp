@@ -30,6 +30,8 @@ struct llama_graph_builder_registry {
     bool empty() const;
     size_t size() const;
 
+    std::string dump_json() const;
+
     std::vector<llama_graph_builder_tensor_decl> tensors;
 
 private:

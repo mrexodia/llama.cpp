@@ -728,6 +728,23 @@ void lgb_return_logits(lgb_context ctx, lgb_value x_handle) {
     }
 }
 
+void lgb_mark(lgb_context ctx, lgb_value value_handle, const char * name, uint32_t name_len, int32_t layer) {
+    if (name == nullptr || name_len == 0 || name_len > LGB_PLUGIN_MAX_NAME_LEN) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(lgb_context_mutex());
+    lgb_host_context * hctx = lgb_get_context_locked(ctx);
+    if (hctx == nullptr || !lgb_is_build_context_locked(*hctx, "mark")) {
+        return;
+    }
+    ggml_tensor * value = lgb_get_value_handle_locked(*hctx, value_handle, "mark");
+    if (value != nullptr) {
+        const std::string name_str(name, name + name_len);
+        hctx->graph->cb(value, name_str.c_str(), layer);
+    }
+}
+
 lgb_f32 lgb_api_f32_from_bits(uint32_t bits) {
     return bits;
 }
@@ -951,6 +968,7 @@ public:
         api.apply_cvec = lgb_apply_cvec;
         api.return_embd = lgb_return_embd;
         api.return_logits = lgb_return_logits;
+        api.mark = lgb_mark;
         api.f32_from_bits = lgb_api_f32_from_bits;
         api.f32_rsqrt_u32 = lgb_f32_rsqrt_u32;
 
