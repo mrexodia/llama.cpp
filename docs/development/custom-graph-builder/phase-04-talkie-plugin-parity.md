@@ -55,6 +55,14 @@ examples/custom-graph-builder/talkie-plugin/talkie_plugin.c
 
 or another experimental location. Avoid committing binary artifacts.
 
+The initial example lives at:
+
+```text
+examples/custom-graph-builder/talkie-plugin/talkie_plugin.cpp
+```
+
+It is built as a native module named `lgb-talkie-plugin` and must still be explicitly enabled with both `LLAMA_CUSTOM_ARCH_PLUGIN` and `LLAMA_CUSTOM_ARCH_PLUGIN_BUILD=1` for graph-building tests.
+
 ## Declaration outline
 
 ```c
