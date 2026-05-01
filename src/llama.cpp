@@ -4,6 +4,7 @@
 
 #include "llama-chat.h"
 #include "llama-context.h"
+#include "llama-graph-builder-plugin.h"
 #include "llama-mmap.h"
 #include "llama-vocab.h"
 #include "llama-model-loader.h"
@@ -193,6 +194,10 @@ static struct llama_model * llama_model_load_from_file_impl(
         }
     }
     ggml_time_init();
+
+    if (!llama_graph_builder_plugin_load_from_env()) {
+        return nullptr;
+    }
 
     if (!params.vocab_only && ggml_backend_reg_count() == 0) {
         LLAMA_LOG_ERROR("%s: no backends are loaded. hint: use ggml_backend_load() or ggml_backend_load_all() to load a backend before calling this function\n", __func__);

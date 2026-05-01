@@ -190,10 +190,48 @@ Example manual flow:
 cmake --build build
 
 # build a dummy plugin separately
-# platform-specific command omitted intentionally
+# see the concrete commands below
 
 # run any simple llama.cpp command with env var set
 LLAMA_CUSTOM_ARCH_PLUGIN=/absolute/path/to/dummy-plugin.so ./build/bin/llama-cli ...
+```
+
+A concrete dummy-plugin recipe for local testing:
+
+```c++
+// /tmp/lgb-dummy-plugin.cpp, or %TEMP%\lgb-dummy-plugin.cpp on Windows
+#include "llama-graph-builder-api.h"
+
+#if defined(_WIN32)
+#    define LGB_EXPORT __declspec(dllexport)
+#else
+#    define LGB_EXPORT __attribute__((visibility("default")))
+#endif
+
+extern "C" LGB_EXPORT int lgb_plugin_init(const struct lgb_api * api, uint32_t abi_version) {
+    if (!api || abi_version != LGB_ABI_VERSION || api->abi_version != LGB_ABI_VERSION) {
+        return LGB_ERR_UNSUPPORTED_ABI;
+    }
+
+    const char msg[] = "dummy graph builder plugin initialized";
+    api->log(0, LGB_LOG_INFO, msg, sizeof(msg) - 1);
+    return LGB_OK;
+}
+```
+
+```text
+# Linux
+c++ -std=c++17 -shared -fPIC -Isrc /tmp/lgb-dummy-plugin.cpp -o /tmp/lgb-dummy-plugin.so
+LLAMA_CUSTOM_ARCH_PLUGIN=/tmp/lgb-dummy-plugin.so ./build/bin/llama-cli ...
+
+# macOS
+c++ -std=c++17 -dynamiclib -fPIC -Isrc /tmp/lgb-dummy-plugin.cpp -o /tmp/lgb-dummy-plugin.dylib
+LLAMA_CUSTOM_ARCH_PLUGIN=/tmp/lgb-dummy-plugin.dylib ./build/bin/llama-cli ...
+
+# Windows Developer PowerShell
+cl /LD /EHsc /Isrc $env:TEMP\lgb-dummy-plugin.cpp /Fe:$env:TEMP\lgb-dummy-plugin.dll
+$env:LLAMA_CUSTOM_ARCH_PLUGIN="$env:TEMP\lgb-dummy-plugin.dll"
+.\build\bin\Release\llama-cli.exe ...
 ```
 
 Success criteria:
