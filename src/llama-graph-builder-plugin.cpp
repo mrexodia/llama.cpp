@@ -5,6 +5,7 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 
+#include <cmath>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -31,6 +32,8 @@ namespace {
 constexpr const char * LGB_PLUGIN_ENV_VAR = "LLAMA_CUSTOM_ARCH_PLUGIN";
 constexpr const char * LGB_PLUGIN_INIT_SYMBOL = "lgb_plugin_init";
 constexpr const char * LGB_PLUGIN_DECLARE_MODEL_SYMBOL = "lgb_plugin_declare_model";
+constexpr const char * LGB_PLUGIN_BUILD_GRAPH_SYMBOL = "lgb_plugin_build_graph";
+constexpr const char * LGB_PLUGIN_BUILD_GRAPH_ENV_VAR = "LLAMA_CUSTOM_ARCH_PLUGIN_BUILD";
 constexpr uint32_t LGB_PLUGIN_LOG_MAX_LEN = 64u * 1024u;
 constexpr uint32_t LGB_PLUGIN_MAX_NAME_LEN = 4096u;
 constexpr uint32_t LGB_PLUGIN_MAX_PATTERN_LEN = 4096u;
@@ -88,9 +91,19 @@ uint32_t lgb_f32_from_float(float value) {
     return bits;
 }
 
+enum class lgb_host_phase {
+    declare,
+    build,
+};
+
 struct lgb_host_context {
-    llama_model * model = nullptr;
+    lgb_host_phase phase = lgb_host_phase::declare;
+    const llama_model * model = nullptr;
     llama_graph_builder_registry * registry = nullptr;
+    llm_graph_context * graph = nullptr;
+    llm_graph_input_attn_kv * inp_attn_kv = nullptr;
+    std::vector<ggml_tensor *> tensor_handles;
+    std::vector<ggml_tensor *> value_handles;
     std::string error;
 };
 
@@ -121,18 +134,38 @@ void lgb_set_error_locked(lgb_host_context & hctx, const std::string & error) {
     }
 }
 
-lgb_context lgb_context_create(llama_model & model, llama_graph_builder_registry & registry) {
-    std::lock_guard<std::mutex> lock(lgb_context_mutex());
-
+lgb_context lgb_context_create_id_locked() {
     lgb_context id = lgb_next_context_id();
     if (id == 0) {
         id = ++lgb_next_context_id();
     }
     lgb_next_context_id() = id + 1;
+    return id;
+}
 
+lgb_context lgb_context_create(llama_model & model, llama_graph_builder_registry & registry) {
+    std::lock_guard<std::mutex> lock(lgb_context_mutex());
+
+    lgb_context id = lgb_context_create_id_locked();
     std::unique_ptr<lgb_host_context> hctx(new lgb_host_context());
+    hctx->phase = lgb_host_phase::declare;
     hctx->model = &model;
     hctx->registry = &registry;
+    lgb_contexts().emplace(id, std::move(hctx));
+    return id;
+}
+
+lgb_context lgb_context_create(const llama_model & model, llm_graph_context & graph) {
+    std::lock_guard<std::mutex> lock(lgb_context_mutex());
+
+    lgb_context id = lgb_context_create_id_locked();
+    std::unique_ptr<lgb_host_context> hctx(new lgb_host_context());
+    hctx->phase = lgb_host_phase::build;
+    hctx->model = &model;
+    hctx->registry = model.custom_tensors.get();
+    hctx->graph = &graph;
+    hctx->tensor_handles.push_back(nullptr);
+    hctx->value_handles.push_back(nullptr);
     lgb_contexts().emplace(id, std::move(hctx));
     return id;
 }
@@ -216,6 +249,10 @@ int lgb_declare_tensor_impl(lgb_context ctx, const char * name, uint32_t name_le
 
     lgb_host_context * hctx = lgb_get_context_locked(ctx);
     if (hctx == nullptr || hctx->registry == nullptr) {
+        return LGB_ERR_INVALID_ARGUMENT;
+    }
+    if (hctx->phase != lgb_host_phase::declare) {
+        lgb_set_error_locked(*hctx, "declare_tensor called outside declaration phase");
         return LGB_ERR_INVALID_ARGUMENT;
     }
 
@@ -337,6 +374,373 @@ lgb_f32 lgb_hparam_f32(lgb_context ctx, lgb_hparam_key key, uint32_t layer, lgb_
 
     lgb_set_error_locked(*hctx, "unsupported hparam_f32 key " + std::to_string((int) key));
     return default_value;
+}
+
+float lgb_f32_to_float(lgb_f32 value) {
+    float result;
+    static_assert(sizeof(result) == sizeof(value), "unexpected float size");
+    memcpy(&result, &value, sizeof(result));
+    return result;
+}
+
+bool lgb_is_build_context_locked(lgb_host_context & hctx, const char * fn) {
+    if (hctx.phase != lgb_host_phase::build || hctx.graph == nullptr) {
+        lgb_set_error_locked(hctx, std::string(fn) + " called outside graph build phase");
+        return false;
+    }
+    return true;
+}
+
+ggml_tensor * lgb_get_tensor_handle_locked(lgb_host_context & hctx, lgb_tensor handle, const char * fn) {
+    if (handle == 0 || handle >= hctx.tensor_handles.size() || hctx.tensor_handles[handle] == nullptr) {
+        lgb_set_error_locked(hctx, std::string(fn) + " received invalid tensor handle " + std::to_string(handle));
+        return nullptr;
+    }
+    return hctx.tensor_handles[handle];
+}
+
+ggml_tensor * lgb_get_value_handle_locked(lgb_host_context & hctx, lgb_value handle, const char * fn) {
+    if (handle == 0 || handle >= hctx.value_handles.size() || hctx.value_handles[handle] == nullptr) {
+        lgb_set_error_locked(hctx, std::string(fn) + " received invalid value handle " + std::to_string(handle));
+        return nullptr;
+    }
+    return hctx.value_handles[handle];
+}
+
+lgb_tensor lgb_add_tensor_handle_locked(lgb_host_context & hctx, ggml_tensor * tensor) {
+    if (tensor == nullptr) {
+        return 0;
+    }
+    if (hctx.tensor_handles.size() >= UINT32_MAX) {
+        lgb_set_error_locked(hctx, "tensor handle limit exceeded");
+        return 0;
+    }
+    hctx.tensor_handles.push_back(tensor);
+    return (lgb_tensor) (hctx.tensor_handles.size() - 1);
+}
+
+lgb_value lgb_add_value_handle_locked(lgb_host_context & hctx, ggml_tensor * value) {
+    if (value == nullptr) {
+        return 0;
+    }
+    if (hctx.value_handles.size() >= UINT32_MAX) {
+        lgb_set_error_locked(hctx, "value handle limit exceeded");
+        return 0;
+    }
+    hctx.value_handles.push_back(value);
+    return (lgb_value) (hctx.value_handles.size() - 1);
+}
+
+lgb_tensor lgb_tensor_by_name(lgb_context ctx, const std::string & name) {
+    std::lock_guard<std::mutex> lock(lgb_context_mutex());
+
+    lgb_host_context * hctx = lgb_get_context_locked(ctx);
+    if (hctx == nullptr || hctx->model == nullptr || !lgb_is_build_context_locked(*hctx, "tensor lookup")) {
+        return 0;
+    }
+
+    ggml_tensor * tensor = nullptr;
+    if (hctx->registry) {
+        if (auto * decl = hctx->registry->find(name)) {
+            tensor = decl->tensor;
+        }
+    }
+    if (tensor == nullptr) {
+        tensor = const_cast<ggml_tensor *>(hctx->model->get_tensor(name.c_str()));
+    }
+    if (tensor == nullptr) {
+        lgb_set_error_locked(*hctx, "missing tensor '" + name + "'");
+        return 0;
+    }
+
+    return lgb_add_tensor_handle_locked(*hctx, tensor);
+}
+
+lgb_tensor lgb_tensor_0(lgb_context ctx, const char * name, uint32_t name_len) {
+    if (name == nullptr || name_len == 0 || name_len > LGB_PLUGIN_MAX_NAME_LEN) {
+        return 0;
+    }
+    return lgb_tensor_by_name(ctx, std::string(name, name + name_len));
+}
+
+lgb_tensor lgb_tensor_1(lgb_context ctx, const char * pattern, uint32_t pattern_len, uint32_t i) {
+    std::string name;
+    std::string error;
+    if (!lgb_format_pattern(pattern, pattern_len, { i }, name, error)) {
+        std::lock_guard<std::mutex> lock(lgb_context_mutex());
+        if (auto * hctx = lgb_get_context_locked(ctx)) {
+            lgb_set_error_locked(*hctx, "tensor_1: " + error);
+        }
+        return 0;
+    }
+    return lgb_tensor_by_name(ctx, name);
+}
+
+lgb_tensor lgb_tensor_2(lgb_context ctx, const char * pattern, uint32_t pattern_len, uint32_t i, uint32_t j) {
+    std::string name;
+    std::string error;
+    if (!lgb_format_pattern(pattern, pattern_len, { i, j }, name, error)) {
+        std::lock_guard<std::mutex> lock(lgb_context_mutex());
+        if (auto * hctx = lgb_get_context_locked(ctx)) {
+            lgb_set_error_locked(*hctx, "tensor_2: " + error);
+        }
+        return 0;
+    }
+    return lgb_tensor_by_name(ctx, name);
+}
+
+lgb_value lgb_tensor_value(lgb_context ctx, lgb_tensor tensor_handle) {
+    std::lock_guard<std::mutex> lock(lgb_context_mutex());
+    lgb_host_context * hctx = lgb_get_context_locked(ctx);
+    if (hctx == nullptr || !lgb_is_build_context_locked(*hctx, "tensor_value")) {
+        return 0;
+    }
+    ggml_tensor * tensor = lgb_get_tensor_handle_locked(*hctx, tensor_handle, "tensor_value");
+    return lgb_add_value_handle_locked(*hctx, tensor);
+}
+
+lgb_value lgb_input_embedding(lgb_context ctx, lgb_tensor tok_embd_handle) {
+    std::lock_guard<std::mutex> lock(lgb_context_mutex());
+    lgb_host_context * hctx = lgb_get_context_locked(ctx);
+    if (hctx == nullptr || !lgb_is_build_context_locked(*hctx, "input_embedding")) {
+        return 0;
+    }
+    ggml_tensor * tok_embd = lgb_get_tensor_handle_locked(*hctx, tok_embd_handle, "input_embedding");
+    if (tok_embd == nullptr) {
+        return 0;
+    }
+    return lgb_add_value_handle_locked(*hctx, hctx->graph->build_inp_embd(tok_embd));
+}
+
+lgb_value lgb_input_pos(lgb_context ctx) {
+    std::lock_guard<std::mutex> lock(lgb_context_mutex());
+    lgb_host_context * hctx = lgb_get_context_locked(ctx);
+    if (hctx == nullptr || !lgb_is_build_context_locked(*hctx, "input_pos")) {
+        return 0;
+    }
+    return lgb_add_value_handle_locked(*hctx, hctx->graph->build_inp_pos());
+}
+
+lgb_value lgb_input_out_ids(lgb_context ctx) {
+    std::lock_guard<std::mutex> lock(lgb_context_mutex());
+    lgb_host_context * hctx = lgb_get_context_locked(ctx);
+    if (hctx == nullptr || !lgb_is_build_context_locked(*hctx, "input_out_ids")) {
+        return 0;
+    }
+    ggml_tensor * out_ids = hctx->graph->build_inp_out_ids();
+    if (out_ids == nullptr) {
+        lgb_set_error_locked(*hctx, "input_out_ids is unavailable for this graph");
+        return 0;
+    }
+    return lgb_add_value_handle_locked(*hctx, out_ids);
+}
+
+lgb_value lgb_linear(lgb_context ctx, lgb_tensor weight_handle, lgb_value x_handle) {
+    std::lock_guard<std::mutex> lock(lgb_context_mutex());
+    lgb_host_context * hctx = lgb_get_context_locked(ctx);
+    if (hctx == nullptr || !lgb_is_build_context_locked(*hctx, "linear")) {
+        return 0;
+    }
+    ggml_tensor * weight = lgb_get_tensor_handle_locked(*hctx, weight_handle, "linear");
+    ggml_tensor * x = lgb_get_value_handle_locked(*hctx, x_handle, "linear");
+    if (weight == nullptr || x == nullptr) {
+        return 0;
+    }
+    return lgb_add_value_handle_locked(*hctx, hctx->graph->build_lora_mm(weight, x));
+}
+
+lgb_value lgb_rms_norm(lgb_context ctx, lgb_value x_handle, lgb_f32 eps) {
+    std::lock_guard<std::mutex> lock(lgb_context_mutex());
+    lgb_host_context * hctx = lgb_get_context_locked(ctx);
+    if (hctx == nullptr || !lgb_is_build_context_locked(*hctx, "rms_norm")) {
+        return 0;
+    }
+    ggml_tensor * x = lgb_get_value_handle_locked(*hctx, x_handle, "rms_norm");
+    if (x == nullptr) {
+        return 0;
+    }
+    return lgb_add_value_handle_locked(*hctx, ggml_rms_norm(hctx->graph->ctx0, x, lgb_f32_to_float(eps)));
+}
+
+lgb_value lgb_reshape_3d(lgb_context ctx, lgb_value x_handle, int64_t ne0, int64_t ne1, int64_t ne2) {
+    std::lock_guard<std::mutex> lock(lgb_context_mutex());
+    lgb_host_context * hctx = lgb_get_context_locked(ctx);
+    if (hctx == nullptr || !lgb_is_build_context_locked(*hctx, "reshape_3d")) {
+        return 0;
+    }
+    ggml_tensor * x = lgb_get_value_handle_locked(*hctx, x_handle, "reshape_3d");
+    if (x == nullptr) {
+        return 0;
+    }
+    return lgb_add_value_handle_locked(*hctx, ggml_reshape_3d(hctx->graph->ctx0, x, ne0, ne1, ne2));
+}
+
+lgb_value lgb_cast_f32(lgb_context ctx, lgb_value x_handle) {
+    std::lock_guard<std::mutex> lock(lgb_context_mutex());
+    lgb_host_context * hctx = lgb_get_context_locked(ctx);
+    if (hctx == nullptr || !lgb_is_build_context_locked(*hctx, "cast_f32")) {
+        return 0;
+    }
+    ggml_tensor * x = lgb_get_value_handle_locked(*hctx, x_handle, "cast_f32");
+    if (x == nullptr) {
+        return 0;
+    }
+    return lgb_add_value_handle_locked(*hctx, ggml_cast(hctx->graph->ctx0, x, GGML_TYPE_F32));
+}
+
+lgb_value lgb_add(lgb_context ctx, lgb_value a_handle, lgb_value b_handle) {
+    std::lock_guard<std::mutex> lock(lgb_context_mutex());
+    lgb_host_context * hctx = lgb_get_context_locked(ctx);
+    if (hctx == nullptr || !lgb_is_build_context_locked(*hctx, "add")) {
+        return 0;
+    }
+    ggml_tensor * a = lgb_get_value_handle_locked(*hctx, a_handle, "add");
+    ggml_tensor * b = lgb_get_value_handle_locked(*hctx, b_handle, "add");
+    if (a == nullptr || b == nullptr) {
+        return 0;
+    }
+    return lgb_add_value_handle_locked(*hctx, ggml_add(hctx->graph->ctx0, a, b));
+}
+
+lgb_value lgb_mul(lgb_context ctx, lgb_value a_handle, lgb_value b_handle) {
+    std::lock_guard<std::mutex> lock(lgb_context_mutex());
+    lgb_host_context * hctx = lgb_get_context_locked(ctx);
+    if (hctx == nullptr || !lgb_is_build_context_locked(*hctx, "mul")) {
+        return 0;
+    }
+    ggml_tensor * a = lgb_get_value_handle_locked(*hctx, a_handle, "mul");
+    ggml_tensor * b = lgb_get_value_handle_locked(*hctx, b_handle, "mul");
+    if (a == nullptr || b == nullptr) {
+        return 0;
+    }
+    return lgb_add_value_handle_locked(*hctx, ggml_mul(hctx->graph->ctx0, a, b));
+}
+
+lgb_value lgb_silu(lgb_context ctx, lgb_value x_handle) {
+    std::lock_guard<std::mutex> lock(lgb_context_mutex());
+    lgb_host_context * hctx = lgb_get_context_locked(ctx);
+    if (hctx == nullptr || !lgb_is_build_context_locked(*hctx, "silu")) {
+        return 0;
+    }
+    ggml_tensor * x = lgb_get_value_handle_locked(*hctx, x_handle, "silu");
+    if (x == nullptr) {
+        return 0;
+    }
+    return lgb_add_value_handle_locked(*hctx, ggml_silu(hctx->graph->ctx0, x));
+}
+
+lgb_value lgb_get_rows(lgb_context ctx, lgb_value x_handle, lgb_value rows_handle) {
+    std::lock_guard<std::mutex> lock(lgb_context_mutex());
+    lgb_host_context * hctx = lgb_get_context_locked(ctx);
+    if (hctx == nullptr || !lgb_is_build_context_locked(*hctx, "get_rows")) {
+        return 0;
+    }
+    ggml_tensor * x = lgb_get_value_handle_locked(*hctx, x_handle, "get_rows");
+    ggml_tensor * rows = lgb_get_value_handle_locked(*hctx, rows_handle, "get_rows");
+    if (x == nullptr || rows == nullptr) {
+        return 0;
+    }
+    return lgb_add_value_handle_locked(*hctx, ggml_get_rows(hctx->graph->ctx0, x, rows));
+}
+
+lgb_value lgb_rope_ext_back(lgb_context ctx, lgb_value x_handle, lgb_value pos_handle, uint32_t n_rot) {
+    std::lock_guard<std::mutex> lock(lgb_context_mutex());
+    lgb_host_context * hctx = lgb_get_context_locked(ctx);
+    if (hctx == nullptr || !lgb_is_build_context_locked(*hctx, "rope_ext_back")) {
+        return 0;
+    }
+    ggml_tensor * x = lgb_get_value_handle_locked(*hctx, x_handle, "rope_ext_back");
+    ggml_tensor * pos = lgb_get_value_handle_locked(*hctx, pos_handle, "rope_ext_back");
+    if (x == nullptr || pos == nullptr) {
+        return 0;
+    }
+    llm_graph_context & g = *hctx->graph;
+    return lgb_add_value_handle_locked(*hctx, ggml_rope_ext_back(
+                g.ctx0, x, pos, nullptr, (int) n_rot, g.rope_type, g.n_ctx_orig,
+                g.freq_base, g.freq_scale, g.ext_factor, g.attn_factor, g.beta_fast, g.beta_slow));
+}
+
+lgb_value lgb_self_attn_kv(lgb_context ctx, uint32_t layer, lgb_value q_handle, lgb_value k_handle, lgb_value v_handle, lgb_tensor wo_handle, lgb_f32 scale) {
+    std::lock_guard<std::mutex> lock(lgb_context_mutex());
+    lgb_host_context * hctx = lgb_get_context_locked(ctx);
+    if (hctx == nullptr || !lgb_is_build_context_locked(*hctx, "self_attn_kv")) {
+        return 0;
+    }
+    ggml_tensor * q = lgb_get_value_handle_locked(*hctx, q_handle, "self_attn_kv");
+    ggml_tensor * k = lgb_get_value_handle_locked(*hctx, k_handle, "self_attn_kv");
+    ggml_tensor * v = lgb_get_value_handle_locked(*hctx, v_handle, "self_attn_kv");
+    ggml_tensor * wo = lgb_get_tensor_handle_locked(*hctx, wo_handle, "self_attn_kv");
+    if (q == nullptr || k == nullptr || v == nullptr || wo == nullptr) {
+        return 0;
+    }
+    if (layer >= hctx->graph->hparams.n_layer) {
+        lgb_set_error_locked(*hctx, "self_attn_kv layer out of range: " + std::to_string(layer));
+        return 0;
+    }
+    if (hctx->inp_attn_kv == nullptr) {
+        hctx->inp_attn_kv = hctx->graph->build_attn_inp_kv();
+    }
+    return lgb_add_value_handle_locked(*hctx, hctx->graph->build_attn(
+                hctx->inp_attn_kv, wo, nullptr, nullptr, q, k, v, nullptr, nullptr, nullptr,
+                lgb_f32_to_float(scale), (int) layer));
+}
+
+lgb_value lgb_apply_cvec(lgb_context ctx, lgb_value x_handle, uint32_t layer) {
+    std::lock_guard<std::mutex> lock(lgb_context_mutex());
+    lgb_host_context * hctx = lgb_get_context_locked(ctx);
+    if (hctx == nullptr || !lgb_is_build_context_locked(*hctx, "apply_cvec")) {
+        return 0;
+    }
+    ggml_tensor * x = lgb_get_value_handle_locked(*hctx, x_handle, "apply_cvec");
+    if (x == nullptr) {
+        return 0;
+    }
+    if (layer >= hctx->graph->hparams.n_layer) {
+        lgb_set_error_locked(*hctx, "apply_cvec layer out of range: " + std::to_string(layer));
+        return 0;
+    }
+    return lgb_add_value_handle_locked(*hctx, hctx->graph->build_cvec(x, (int) layer));
+}
+
+void lgb_return_embd(lgb_context ctx, lgb_value x_handle) {
+    std::lock_guard<std::mutex> lock(lgb_context_mutex());
+    lgb_host_context * hctx = lgb_get_context_locked(ctx);
+    if (hctx == nullptr || !lgb_is_build_context_locked(*hctx, "return_embd")) {
+        return;
+    }
+    ggml_tensor * x = lgb_get_value_handle_locked(*hctx, x_handle, "return_embd");
+    if (x != nullptr) {
+        hctx->graph->res->t_embd = x;
+        ggml_build_forward_expand(hctx->graph->gf, x);
+    }
+}
+
+void lgb_return_logits(lgb_context ctx, lgb_value x_handle) {
+    std::lock_guard<std::mutex> lock(lgb_context_mutex());
+    lgb_host_context * hctx = lgb_get_context_locked(ctx);
+    if (hctx == nullptr || !lgb_is_build_context_locked(*hctx, "return_logits")) {
+        return;
+    }
+    ggml_tensor * x = lgb_get_value_handle_locked(*hctx, x_handle, "return_logits");
+    if (x != nullptr) {
+        hctx->graph->res->t_logits = x;
+        ggml_build_forward_expand(hctx->graph->gf, x);
+    }
+}
+
+lgb_f32 lgb_api_f32_from_bits(uint32_t bits) {
+    return bits;
+}
+
+lgb_f32 lgb_f32_rsqrt_u32(lgb_context ctx, uint32_t x) {
+    if (x == 0) {
+        std::lock_guard<std::mutex> lock(lgb_context_mutex());
+        if (auto * hctx = lgb_get_context_locked(ctx)) {
+            lgb_set_error_locked(*hctx, "f32_rsqrt_u32 called with zero");
+        }
+        return 0;
+    }
+    return lgb_f32_from_float(1.0f / sqrtf((float) x));
 }
 
 #if defined(_WIN32)
@@ -516,6 +920,7 @@ public:
         }
 
         lgb_native_library_symbol_optional(handle, LGB_PLUGIN_DECLARE_MODEL_SYMBOL, declare_model_fn);
+        lgb_native_library_symbol_optional(handle, LGB_PLUGIN_BUILD_GRAPH_SYMBOL, build_graph_fn);
 
         api = {};
         api.abi_version = LGB_ABI_VERSION;
@@ -526,6 +931,28 @@ public:
         api.declare_tensor_2 = lgb_declare_tensor_2;
         api.hparam_u32 = lgb_hparam_u32;
         api.hparam_f32 = lgb_hparam_f32;
+        api.tensor_0 = lgb_tensor_0;
+        api.tensor_1 = lgb_tensor_1;
+        api.tensor_2 = lgb_tensor_2;
+        api.tensor_value = lgb_tensor_value;
+        api.input_embedding = lgb_input_embedding;
+        api.input_pos = lgb_input_pos;
+        api.input_out_ids = lgb_input_out_ids;
+        api.linear = lgb_linear;
+        api.rms_norm = lgb_rms_norm;
+        api.reshape_3d = lgb_reshape_3d;
+        api.cast_f32 = lgb_cast_f32;
+        api.add = lgb_add;
+        api.mul = lgb_mul;
+        api.silu = lgb_silu;
+        api.get_rows = lgb_get_rows;
+        api.rope_ext_back = lgb_rope_ext_back;
+        api.self_attn_kv = lgb_self_attn_kv;
+        api.apply_cvec = lgb_apply_cvec;
+        api.return_embd = lgb_return_embd;
+        api.return_logits = lgb_return_logits;
+        api.f32_from_bits = lgb_api_f32_from_bits;
+        api.f32_rsqrt_u32 = lgb_f32_rsqrt_u32;
 
         const int status = init_fn(&api, LGB_ABI_VERSION);
         if (status != LGB_OK) {
@@ -564,6 +991,26 @@ public:
         return true;
     }
 
+    bool has_build_graph() const {
+        return build_graph_fn != nullptr;
+    }
+
+    bool build_graph(lgb_context ctx, std::string & error) const {
+        if (build_graph_fn == nullptr) {
+            error = "custom architecture plugin does not export lgb_plugin_build_graph";
+            return false;
+        }
+
+        const int status = build_graph_fn(ctx);
+        if (status != LGB_OK) {
+            error = "custom architecture plugin lgb_plugin_build_graph failed with " +
+                    std::string(lgb_status_name(status)) + " (" + std::to_string(status) + ")";
+            return false;
+        }
+
+        return true;
+    }
+
 private:
     void close() {
         if (handle != nullptr) {
@@ -572,12 +1019,14 @@ private:
         }
         init_fn = nullptr;
         declare_model_fn = nullptr;
+        build_graph_fn = nullptr;
         api = {};
     }
 
     lgb_native_library_handle handle = nullptr;
     lgb_plugin_init_fn init_fn = nullptr;
     lgb_plugin_declare_model_fn declare_model_fn = nullptr;
+    lgb_plugin_build_graph_fn build_graph_fn = nullptr;
     lgb_api api = {};
 };
 
@@ -653,5 +1102,49 @@ bool llama_graph_builder_plugin_declare_model(llama_model & model) {
 
     LLAMA_LOG_INFO("llama_graph_builder_plugin_declare_model: custom architecture plugin declared %zu tensor(s)\n",
             model.custom_tensors->size());
+    return true;
+}
+
+bool llama_graph_builder_plugin_build_graph_enabled() {
+    if (!llama_graph_builder_plugin_load_from_env()) {
+        return false;
+    }
+
+    auto & state = lgb_plugin_loader();
+    if (!state.plugin || !state.plugin->has_build_graph()) {
+        return false;
+    }
+
+    const char * enabled = std::getenv(LGB_PLUGIN_BUILD_GRAPH_ENV_VAR);
+    return enabled != nullptr && enabled[0] != '\0' && !(enabled[0] == '0' && enabled[1] == '\0');
+}
+
+bool llama_graph_builder_plugin_build_graph(const llama_model & model, llm_graph_context & graph) {
+    if (!llama_graph_builder_plugin_build_graph_enabled()) {
+        return false;
+    }
+
+    auto & state = lgb_plugin_loader();
+    GGML_ASSERT(state.plugin && state.plugin->has_build_graph());
+
+    lgb_context ctx = lgb_context_create(model, graph);
+
+    std::string error;
+    const bool ok = state.plugin->build_graph(ctx, error);
+    std::string context_error = lgb_context_destroy(ctx);
+
+    if (!ok) {
+        LLAMA_LOG_ERROR("llama_graph_builder_plugin_build_graph: %s\n", error.c_str());
+        return false;
+    }
+    if (!context_error.empty()) {
+        LLAMA_LOG_ERROR("llama_graph_builder_plugin_build_graph: %s\n", context_error.c_str());
+        return false;
+    }
+    if (graph.res->t_logits == nullptr && graph.res->t_embd == nullptr) {
+        LLAMA_LOG_ERROR("llama_graph_builder_plugin_build_graph: plugin did not return logits or embeddings\n");
+        return false;
+    }
+
     return true;
 }

@@ -8712,10 +8712,21 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
     return res;
 }
 
+struct llm_build_custom_graph_plugin : public llm_graph_context {
+    llm_build_custom_graph_plugin(const llama_model & model, const llm_graph_params & params) : llm_graph_context(params) {
+        if (!llama_graph_builder_plugin_build_graph(model, *this)) {
+            throw std::runtime_error("custom architecture plugin graph build failed");
+        }
+    }
+};
+
 ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     std::unique_ptr<llm_graph_context> llm;
 
-    switch (arch) {
+    if (llama_graph_builder_plugin_build_graph_enabled()) {
+        LLAMA_LOG_WARN("%s: custom architecture plugin graph building is enabled; native architecture builder is being bypassed for development\n", __func__);
+        llm = std::make_unique<llm_build_custom_graph_plugin>(*this, params);
+    } else switch (arch) {
         case LLM_ARCH_LLAMA:
             {
                 llm = std::make_unique<llm_build_llama<false>>(*this, params);

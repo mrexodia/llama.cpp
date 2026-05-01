@@ -50,9 +50,12 @@ The host calls this from a custom graph builder path analogous to native `llm_bu
 lgb_tensor (*tensor_0)(lgb_context ctx, const char * name, uint32_t name_len);
 lgb_tensor (*tensor_1)(lgb_context ctx, const char * pattern, uint32_t pattern_len, uint32_t i);
 lgb_tensor (*tensor_2)(lgb_context ctx, const char * pattern, uint32_t pattern_len, uint32_t i, uint32_t j);
+lgb_value  (*tensor_value)(lgb_context ctx, lgb_tensor tensor);
 ```
 
 `tensor_1` and `tensor_2` are fixed-format helpers for `%u`-style indices. Avoid general varargs/`printf` in the plugin ABI.
+
+`tensor_value` converts a tensor handle into a value handle for scalar/gain tensors that participate directly in elementwise graph ops.
 
 ### Inputs
 
@@ -207,6 +210,16 @@ logits = mul(linear(lm_head, embd), lm_head_gain)
 return_embd(embd)
 return_logits(logits)
 ```
+
+## Explicit graph-build enablement
+
+The native architecture builder remains the default even when a plugin is loaded. For the development plugin graph path, require an additional explicit opt-in:
+
+```text
+LLAMA_CUSTOM_ARCH_PLUGIN_BUILD=1
+```
+
+This bypasses the native graph builder for the loaded model and is unsafe development-only behavior.
 
 ## Deliverables
 

@@ -6,7 +6,7 @@
 extern "C" {
 #endif
 
-#define LGB_ABI_VERSION 2u
+#define LGB_ABI_VERSION 3u
 #define LGB_HPARAM_LAYER_GLOBAL UINT32_MAX
 
 typedef uint32_t lgb_context;
@@ -88,6 +88,33 @@ typedef struct lgb_api {
     // LGB_HPARAM_LAYER_GLOBAL is treated as layer 0.
     uint32_t (*hparam_u32)(lgb_context ctx, lgb_hparam_key key, uint32_t layer, uint32_t default_value);
     lgb_f32  (*hparam_f32)(lgb_context ctx, lgb_hparam_key key, uint32_t layer, lgb_f32 default_value);
+
+    lgb_tensor (*tensor_0)(lgb_context ctx, const char * name, uint32_t name_len);
+    lgb_tensor (*tensor_1)(lgb_context ctx, const char * pattern, uint32_t pattern_len, uint32_t i);
+    lgb_tensor (*tensor_2)(lgb_context ctx, const char * pattern, uint32_t pattern_len, uint32_t i, uint32_t j);
+    lgb_value  (*tensor_value)(lgb_context ctx, lgb_tensor tensor);
+
+    lgb_value (*input_embedding)(lgb_context ctx, lgb_tensor tok_embd);
+    lgb_value (*input_pos)(lgb_context ctx);
+    lgb_value (*input_out_ids)(lgb_context ctx);
+
+    lgb_value (*linear)(lgb_context ctx, lgb_tensor weight, lgb_value x);
+    lgb_value (*rms_norm)(lgb_context ctx, lgb_value x, lgb_f32 eps);
+    lgb_value (*reshape_3d)(lgb_context ctx, lgb_value x, int64_t ne0, int64_t ne1, int64_t ne2);
+    lgb_value (*cast_f32)(lgb_context ctx, lgb_value x);
+    lgb_value (*add)(lgb_context ctx, lgb_value a, lgb_value b);
+    lgb_value (*mul)(lgb_context ctx, lgb_value a, lgb_value b);
+    lgb_value (*silu)(lgb_context ctx, lgb_value x);
+    lgb_value (*get_rows)(lgb_context ctx, lgb_value x, lgb_value rows);
+    lgb_value (*rope_ext_back)(lgb_context ctx, lgb_value x, lgb_value pos, uint32_t n_rot);
+    lgb_value (*self_attn_kv)(lgb_context ctx, uint32_t layer, lgb_value q, lgb_value k, lgb_value v, lgb_tensor wo, lgb_f32 scale);
+    lgb_value (*apply_cvec)(lgb_context ctx, lgb_value x, uint32_t layer);
+
+    void (*return_embd)(lgb_context ctx, lgb_value x);
+    void (*return_logits)(lgb_context ctx, lgb_value x);
+
+    lgb_f32 (*f32_from_bits)(uint32_t bits);
+    lgb_f32 (*f32_rsqrt_u32)(lgb_context ctx, uint32_t x);
 } lgb_api;
 
 typedef int (*lgb_plugin_init_fn)(const lgb_api * api, uint32_t abi_version);
